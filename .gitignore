@@ -1,0 +1,6 @@
+/target/
+**/*.rs.bk
+*.old
+.meshnote-workspace/
+.DS_Store
+Thumbs.db

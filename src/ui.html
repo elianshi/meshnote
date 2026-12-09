@@ -1,0 +1,1574 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MeshNote · 局域网 P2P 文件与备忘录节点同步</title>
+<style>
+:root {
+  --bg: #0b0f17;
+  --panel: #121826;
+  --panel-2: #182032;
+  --border: #253047;
+  --text: #e6edf7;
+  --muted: #8b9bb4;
+  --accent: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --green: #22c55e;
+  --green-soft: rgba(34, 197, 94, 0.15);
+  --amber: #f59e0b;
+  --amber-soft: rgba(245, 158, 11, 0.16);
+  --red: #ef4444;
+  --red-soft: rgba(239, 68, 68, 0.15);
+  --purple: #a855f7;
+  --purple-soft: rgba(168, 85, 247, 0.16);
+  --radius: 10px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 14px; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--border); background: var(--panel-2); border-radius: 8px; padding: 7px 13px; transition: 0.15s ease; display: inline-flex; align-items: center; gap: 6px; }
+button:hover { border-color: var(--accent); background: #1f2a3f; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+button.primary:hover { filter: brightness(1.1); }
+button.danger { background: var(--red-soft); border-color: rgba(239,68,68,0.4); color: #fca5a5; }
+button.danger:hover { background: rgba(239,68,68,0.28); }
+button.warn { background: var(--amber-soft); border-color: rgba(245,158,11,0.45); color: #fcd34d; }
+button.sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+input, textarea, select { background: #0d1320; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; outline: none; }
+input:focus, textarea:focus { border-color: var(--accent); }
+
+.app { display: flex; flex-direction: column; height: 100vh; }
+.topbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -0.2px; }
+.brand-logo { width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, #3b82f6, #8b5cf6); display: grid; place-items: center; color: #fff; font-weight: 800; }
+.meta-pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
+  border-radius: 999px; font-size: 12px; background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+}
+.pill.ok { color: #86efac; border-color: rgba(34,197,94,0.35); background: var(--green-soft); }
+.pill.conflict { color: #fcd34d; border-color: rgba(245,158,11,0.45); background: var(--amber-soft); cursor: pointer; font-weight: 600; }
+.pill.os-windows { color: #93c5fd; }
+.pill.os-macos { color: #e2e8f0; }
+.pill.os-linux { color: #fdba74; }
+
+.nav {
+  display: flex; align-items: center; gap: 6px; padding: 8px 18px;
+  background: var(--panel); border-bottom: 1px solid var(--border); overflow-x: auto;
+}
+.tab-btn {
+  background: transparent; border: 1px solid transparent; color: var(--muted);
+  padding: 7px 14px; border-radius: 8px; font-weight: 500;
+}
+.tab-btn:hover { color: var(--text); background: var(--panel-2); border-color: transparent; }
+.tab-btn.active { background: var(--accent-soft); color: #93c5fd; border-color: rgba(59,130,246,0.4); }
+.badge-count { background: rgba(255,255,255,0.1); padding: 1px 6px; border-radius: 999px; font-size: 11px; }
+
+.main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
+.view { display: none; flex: 1; overflow: hidden; }
+.view.active { display: flex; }
+
+/* Memos split view */
+.memos-layout { display: grid; grid-template-columns: 310px 1fr; width: 100%; height: 100%; }
+.sidebar { border-right: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; overflow: hidden; }
+.sidebar-head { padding: 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.sidebar-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.memo-card {
+  padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2);
+  cursor: pointer; transition: 0.12s;
+}
+.memo-card:hover { border-color: #3f5278; }
+.memo-card.active { border-color: var(--accent); background: rgba(59,130,246,0.12); }
+.memo-card.conflicted { border-color: var(--amber); }
+.memo-card.deleted { opacity: 0.55; border-style: dashed; }
+.memo-card-title { font-weight: 600; display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+.memo-card-sub { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+
+.editor-pane { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+.editor-toolbar {
+  padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--panel);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.editor-fields { padding: 12px 16px; display: flex; gap: 10px; flex-wrap: wrap; border-bottom: 1px solid var(--border); }
+.editor-body { flex: 1; display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; }
+.editor-body textarea {
+  width: 100%; height: 100%; border: none; border-right: 1px solid var(--border); border-radius: 0;
+  resize: none; padding: 16px; font-family: var(--mono); font-size: 13px; line-height: 1.6; background: #0b101b;
+}
+.preview-box { padding: 16px 20px; overflow-y: auto; line-height: 1.65; }
+.preview-box h1, .preview-box h2, .preview-box h3 { margin-top: 0.8em; margin-bottom: 0.4em; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+.preview-box code { font-family: var(--mono); background: var(--panel-2); padding: 2px 5px; border-radius: 4px; font-size: 12px; }
+.preview-box pre { background: #0d1320; border: 1px solid var(--border); padding: 12px; border-radius: 8px; overflow-x: auto; }
+
+.conflict-banner {
+  background: var(--amber-soft); border-bottom: 1px solid rgba(245,158,11,0.45);
+  padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+
+/* Files view */
+.scroll-view { flex: 1; overflow-y: auto; padding: 18px; width: 100%; }
+.container { max-width: 1220px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.dropzone {
+  border: 2px dashed var(--border); border-radius: var(--radius); padding: 22px;
+  background: var(--panel); text-align: center; transition: 0.15s;
+}
+.dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+.card-header { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--border); font-size: 13px; }
+th { color: var(--muted); font-weight: 500; background: rgba(255,255,255,0.02); }
+tr:last-child td { border-bottom: none; }
+tr:hover td { background: rgba(255,255,255,0.02); }
+
+/* Timeline & DAG */
+.node-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 12px 14px; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.tag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+.tag-create { background: var(--green-soft); color: #86efac; }
+.tag-update { background: var(--accent-soft); color: #93c5fd; }
+.tag-delete { background: var(--red-soft); color: #fca5a5; }
+.tag-restore { background: var(--purple-soft); color: #d8b4fe; }
+.tag-merge { background: var(--amber-soft); color: #fcd34d; }
+.mono { font-family: var(--mono); font-size: 12px; }
+
+/* Modal */
+.modal-backdrop {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.72); display: none;
+  align-items: center; justify-content: center; padding: 20px; z-index: 100;
+}
+.modal-backdrop.open { display: flex; }
+.modal {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  width: min(1080px, 96vw); max-height: 90vh; display: flex; flex-direction: column; overflow: hidden;
+  box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+}
+.modal-header { padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.modal-body { padding: 16px 18px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+
+.dag-graph-box { background: #0a0f1a; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; }
+.diff-box { background: #0a0f1a; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; font-family: var(--mono); font-size: 12px; }
+.diff-line { display: grid; grid-template-columns: 44px 44px 20px 1fr; padding: 2px 8px; white-space: pre-wrap; word-break: break-all; }
+.diff-line.insert { background: rgba(34,197,94,0.16); color: #bbf7d0; }
+.diff-line.delete { background: rgba(239,68,68,0.16); color: #fecaca; }
+.diff-line.equal { color: var(--muted); }
+
+.toast {
+  position: fixed; right: 18px; bottom: 18px; background: var(--panel-2); border: 1px solid var(--accent);
+  padding: 10px 14px; border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,0.45); z-index: 200;
+  display: none; max-width: 380px;
+}
+.toast.show { display: block; }
+
+@media (max-width: 860px) {
+  .memos-layout { grid-template-columns: 1fr; }
+  .sidebar { max-height: 240px; }
+  .editor-body { grid-template-columns: 1fr; }
+  .preview-box { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">M</div>
+      <div>
+        <div>MeshNote <span style="font-weight:400;color:var(--muted);font-size:12px">LAN P2P + DAG</span></div>
+      </div>
+    </div>
+    <div class="meta-pills">
+      <span id="pill-device" class="pill">加载中...</span>
+      <span id="pill-version" class="pill mono">v-</span>
+      <span id="pill-cluster" class="pill mono">Cluster: -</span>
+      <span id="pill-ws" class="pill">WS: 连接中</span>
+      <span id="pill-update" class="pill conflict" style="display:none" onclick="switchTab('peers')">⬆️ 更新状态</span>
+      <span id="pill-conflicts" class="pill conflict" style="display:none" onclick="openConflictFilter()">⚠️ 0 个分支冲突</span>
+      <button class="sm" onclick="switchTab('install')">📲 新设备安装/加入</button>
+      <button class="sm primary" onclick="triggerSync()">🔄 立即同步</button>
+    </div>
+  </header>
+
+  <nav class="nav">
+    <button class="tab-btn active" data-tab="memos" onclick="switchTab('memos')">📝 备忘录 <span id="cnt-memos" class="badge-count">0</span></button>
+    <button class="tab-btn" data-tab="files" onclick="switchTab('files')">📁 共享文件 <span id="cnt-files" class="badge-count">0</span></button>
+    <button class="tab-btn" data-tab="nodes" onclick="switchTab('nodes')">🌿 变更节点链 (DAG) <span id="cnt-nodes" class="badge-count">0</span></button>
+    <button class="tab-btn" data-tab="peers" onclick="switchTab('peers')">🌐 局域网节点 <span id="cnt-peers" class="badge-count">0</span></button>
+    <button class="tab-btn" data-tab="install" onclick="switchTab('install')">📲 一键安装与同步</button>
+  </nav>
+
+  <main class="main">
+    <!-- MEMOS TAB -->
+    <section id="tab-memos" class="view active">
+      <div class="memos-layout">
+        <aside class="sidebar">
+          <div class="sidebar-head">
+            <div style="display:flex;gap:6px">
+              <input id="memo-search" type="text" placeholder="搜索备忘录 / 标签..." style="flex:1" oninput="renderMemoList()" />
+              <button class="primary sm" onclick="newMemo()">+ 新建</button>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)">
+              <input id="show-deleted-memos" type="checkbox" onchange="renderMemoList()" /> 显示已删除备忘录（可恢复）
+            </label>
+          </div>
+          <div id="memo-list" class="sidebar-list"></div>
+        </aside>
+
+        <div class="editor-pane">
+          <div id="memo-conflict-banner" class="conflict-banner" style="display:none">
+            <div>⚠️ <strong>检测到并发更新分叉</strong>：本地与远端同时更新了此备忘录，所有变更节点均已保留。</div>
+            <button class="warn sm" onclick="openCurrentMemoDag()">🌿 查看分叉并解决冲突</button>
+          </div>
+          <div class="editor-toolbar">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span id="memo-status-badge" class="pill">新建草稿</span>
+              <button id="btn-memo-dag" class="sm" style="display:none" onclick="openCurrentMemoDag()">🌿 变更节点 (<span id="memo-node-cnt">0</span>)</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <button id="btn-memo-pin" class="sm" onclick="toggleMemoPin()">📌 置顶</button>
+              <button class="primary sm" onclick="saveCurrentMemo()">💾 保存变更节点</button>
+              <button id="btn-memo-del" class="danger sm" style="display:none" onclick="deleteCurrentMemo()">🗑 删除</button>
+            </div>
+          </div>
+          <div class="editor-fields">
+            <input id="memo-title" type="text" placeholder="备忘录标题..." style="flex:2;min-width:200px;font-weight:600" />
+            <input id="memo-tags" type="text" placeholder="标签（逗号分隔，如: work, idea）" style="flex:1;min-width:160px" />
+          </div>
+          <div class="editor-body">
+            <textarea id="memo-content" placeholder="支持 Markdown 语法，每次保存都会生成不可变变更节点并自动同步到局域网..." oninput="renderMemoPreview()"></textarea>
+            <div id="memo-preview" class="preview-box"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FILES TAB -->
+    <section id="tab-files" class="view">
+      <div class="scroll-view">
+        <div class="container">
+          <div id="file-dropzone" class="dropzone">
+            <div style="font-size:15px;font-weight:600;margin-bottom:6px">拖拽文件到此处上传，或直接放入本地共享目录</div>
+            <div id="shared-dir-hint" class="mono" style="color:var(--muted);margin-bottom:12px">共享目录: -</div>
+            <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
+              <input id="upload-folder" type="text" placeholder="可选子目录 (如 docs/2026)" style="width:220px" />
+              <input id="file-input" type="file" multiple style="display:none" onchange="handleFilePicker(this.files)" />
+              <button class="primary" onclick="document.getElementById('file-input').click()">📤 选择文件上传</button>
+              <button onclick="openNewTextFileModal()">📝 新建文本文件</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <strong>共享文件列表</strong>
+                <input id="file-search" type="text" placeholder="过滤文件名..." oninput="renderFiles()" style="width:220px;padding:5px 9px" />
+                <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:5px">
+                  <input id="show-deleted-files" type="checkbox" onchange="renderFiles()" /> 显示已删除文件
+                </label>
+              </div>
+              <span style="font-size:12px;color:var(--muted)">每次本地更新均保留完整历史节点</span>
+            </div>
+            <div style="overflow-x:auto">
+              <table>
+                <thead>
+                  <tr>
+                    <th>文件路径</th>
+                    <th>大小</th>
+                    <th>节点数 / 状态</th>
+                    <th>最后更新设备</th>
+                    <th>时间</th>
+                    <th style="text-align:right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="files-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- NODES / DAG TAB -->
+    <section id="tab-nodes" class="view">
+      <div class="scroll-view">
+        <div class="container">
+          <div class="card">
+            <div class="card-header">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong>全局变更节点时间线</strong>
+                <select id="node-filter-kind" onchange="renderNodes()">
+                  <option value="all">全部类型</option>
+                  <option value="memo">仅备忘录</option>
+                  <option value="file">仅共享文件</option>
+                  <option value="conflicts">仅分支冲突项</option>
+                </select>
+                <input id="node-search" type="text" placeholder="搜索文件名 / 标题 / 作者 / Hash..." oninput="renderNodes()" style="width:250px;padding:5px 9px" />
+              </div>
+              <span style="font-size:12px;color:var(--muted)">不可变内容寻址 DAG · 点击“分支图 / 回滚”可对比或恢复任意节点</span>
+            </div>
+          </div>
+          <div id="nodes-list" style="display:flex;flex-direction:column;gap:8px"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PEERS TAB -->
+    <section id="tab-peers" class="view">
+      <div class="scroll-view">
+        <div class="container">
+          <div class="card">
+            <div class="card-header">
+              <strong>手动添加对端设备（跨网段 / 关闭广播时可用）</strong>
+            </div>
+            <div style="padding:14px 16px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+              <input id="manual-peer-addr" type="text" placeholder="输入对端 IP:P2P端口 (例如 192.168.1.25:47778)" style="flex:1;min-width:260px" />
+              <button class="primary" onclick="addManualPeer()">🔗 连接并同步</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <strong>已发现的局域网节点 (Windows / macOS / Linux)</strong>
+              <button class="sm" onclick="refreshAll()">刷新列表</button>
+            </div>
+            <div style="overflow-x:auto">
+              <table>
+                <thead>
+                  <tr>
+                    <th>设备名称</th>
+                    <th>系统 / 架构</th>
+                    <th>版本</th>
+                    <th>P2P 地址</th>
+                    <th>发现方式</th>
+                    <th>状态</th>
+                    <th>最后同步</th>
+                  </tr>
+                </thead>
+                <tbody id="peers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <strong>🚀 版本控制与局域网自动更新分发</strong>
+                <span id="update-status-pill" class="pill" style="margin-left:8px">-</span>
+              </div>
+              <button class="sm" onclick="checkUpdatesNow()">🔍 检查高版本节点</button>
+            </div>
+            <div style="padding:14px 16px;display:flex;flex-direction:column;gap:12px">
+              <div id="update-summary-text" style="color:var(--muted)"></div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px;background:#0d1320;border:1px solid var(--border);border-radius:8px">
+                <span style="font-size:12px;color:var(--muted)">分发跨平台高版本二进制（同平台低版本节点会自动从高版本节点拉取；混合系统可上传对应平台包）：</span>
+                <input id="upd-version" type="text" placeholder="版本号 (如 0.3.0)" style="width:140px" />
+                <select id="upd-platform">
+                  <option value="windows-x86_64">windows-x86_64</option>
+                  <option value="windows-aarch64">windows-aarch64</option>
+                  <option value="macos-aarch64">macos-aarch64</option>
+                  <option value="macos-x86_64">macos-x86_64</option>
+                  <option value="linux-x86_64">linux-x86_64</option>
+                  <option value="linux-aarch64">linux-aarch64</option>
+                </select>
+                <input id="upd-file" type="file" style="max-width:240px" />
+                <button class="primary sm" onclick="uploadUpdateBundle()">📤 上传安装包到本节点</button>
+              </div>
+              <div id="update-artifacts-list" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><strong>跨平台互联启动命令参考 (Win / Mac / Linux)</strong></div>
+            <div style="padding:14px 16px">
+              <div style="color:var(--muted);margin-bottom:8px">同一局域网下使用相同的 <span class="mono">--secret</span> 启动即可自动发现并加密同步（未配置则使用默认口令）：</div>
+              <pre id="cli-example" class="mono" style="background:#0a0f1a;border:1px solid var(--border);padding:12px;border-radius:8px;overflow-x:auto;margin:0"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INSTALL TAB -->
+    <section id="tab-install" class="view">
+      <div class="scroll-view">
+        <div class="container">
+          <div class="card" style="border-color:rgba(59,130,246,0.45)">
+            <div class="card-header">
+              <div>
+                <strong>🌐 局域网访问地址（其他电脑浏览器直接打开即可安装并加入同步）</strong>
+              </div>
+              <span id="detected-visitor-os" class="pill ok">识别系统中...</span>
+            </div>
+            <div style="padding:14px 16px;display:flex;flex-direction:column;gap:10px">
+              <div id="lan-urls-list" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"></div>
+              <div style="font-size:12px;color:var(--muted)">
+                安装后的新设备会自动携带当前集群口令与本节点地址启动，**无需本地 Rust 环境**，启动后立即自动同步全部备忘录与共享文件。
+              </div>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px" id="install-cards-grid"></div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <strong>📦 GitHub 发布版本记录</strong>
+                <a id="gh-repo-link" href="https://github.com/elianshi/meshnote/releases" target="_blank" class="mono" style="color:var(--accent);margin-left:8px;text-decoration:none">elianshi/meshnote</a>
+              </div>
+              <button class="sm" onclick="refreshGithubReleases(true)">🔄 刷新 GitHub 版本</button>
+            </div>
+            <div id="gh-releases-body" style="padding:14px 16px;display:flex;flex-direction:column;gap:12px">
+              <div style="color:var(--muted)">正在加载 GitHub Releases...</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- DAG & DIFF MODAL -->
+<div id="dag-modal" class="modal-backdrop">
+  <div class="modal">
+    <div class="modal-header">
+      <div>
+        <strong id="dag-modal-title">变更节点 DAG</strong>
+        <span id="dag-modal-sub" class="mono" style="color:var(--muted);margin-left:8px"></span>
+      </div>
+      <button class="sm" onclick="closeModal('dag-modal')">✕ 关闭</button>
+    </div>
+    <div class="modal-body">
+      <div id="dag-conflict-panel" class="card" style="display:none;border-color:var(--amber)">
+        <div class="card-header" style="background:var(--amber-soft)">
+          <strong>⚠️ 分支冲突解决（当前存在多个未合并节点尖端）</strong>
+          <label style="font-size:12px;display:flex;align-items:center;gap:6px">
+            <input id="keep-copy-checkbox" type="checkbox" checked /> 同时将未选中分支保存为独立副本
+          </label>
+        </div>
+        <div id="dag-conflict-tips" style="padding:12px;display:flex;flex-direction:column;gap:8px"></div>
+      </div>
+
+      <div class="dag-graph-box">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">DAG 分支拓扑图（左旧 → 右新，橙色边框为当前活跃/分叉尖端）</div>
+        <div id="dag-svg-wrap"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <strong>节点列表 & 任意两节点对比</strong>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <select id="diff-select-a"></select>
+            <span>vs</span>
+            <select id="diff-select-b"></select>
+            <button class="primary sm" onclick="runSelectedDiff()">🔍 对比差异</button>
+          </div>
+        </div>
+        <div style="max-height:260px;overflow-y:auto">
+          <table>
+            <thead>
+              <tr>
+                <th>Seq / Hash</th>
+                <th>动作</th>
+                <th>作者 / OS</th>
+                <th>父节点</th>
+                <th>摘要</th>
+                <th>时间</th>
+                <th style="text-align:right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="dag-nodes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="diff-result-wrap" style="display:none">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <strong id="diff-result-title">差异对比</strong>
+          <span id="diff-result-summary" class="mono" style="color:var(--muted)"></span>
+        </div>
+        <div id="diff-lines" class="diff-box"></div>
+      </div>
+
+      <div id="node-preview-wrap" style="display:none">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <strong id="node-preview-title">历史节点快照内容</strong>
+          <button class="sm" onclick="document.getElementById('node-preview-wrap').style.display='none'">隐藏</button>
+        </div>
+        <pre id="node-preview-body" class="mono" style="background:#0a0f1a;border:1px solid var(--border);padding:12px;border-radius:8px;max-height:260px;overflow:auto;white-space:pre-wrap;margin:0"></pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- TEXT FILE EDITOR / PREVIEW MODAL -->
+<div id="file-modal" class="modal-backdrop">
+  <div class="modal" style="width:min(820px,94vw)">
+    <div class="modal-header">
+      <strong id="file-modal-title">编辑文本文件</strong>
+      <button class="sm" onclick="closeModal('file-modal')">✕ 关闭</button>
+    </div>
+    <div class="modal-body">
+      <input id="file-edit-path" type="text" placeholder="相对路径，如 notes/readme.md" />
+      <textarea id="file-edit-content" rows="16" style="font-family:var(--mono);font-size:13px;line-height:1.55;resize:vertical"></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button onclick="closeModal('file-modal')">取消</button>
+        <button class="primary" onclick="saveTextFileModal()">💾 保存并同步节点</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const state = {
+  info: null,
+  memos: [],
+  files: [],
+  nodes: [],
+  peers: [],
+  githubReleases: null,
+  selectedMemoId: null,
+  memoPinned: false,
+  currentDagItemKey: null,
+  currentDagView: null,
+};
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtTime(ms) {
+  if (!ms) return '-';
+  return new Date(ms).toLocaleString();
+}
+
+function fmtBytes(b) {
+  if (b < 1024) return b + ' B';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+  return (b / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function osBadge(os) {
+  const icons = { windows: '🪟 Win', macos: '🍎 Mac', linux: '🐧 Linux' };
+  const label = icons[os] || ('💻 ' + os);
+  return `<span class="pill os-${esc(os)}" style="padding:2px 7px;font-size:11px">${label}</span>`;
+}
+
+function actionTag(action) {
+  const map = {
+    create: ['新建', 'tag-create'],
+    update: ['更新', 'tag-update'],
+    delete: ['删除', 'tag-delete'],
+    restore: ['回滚恢复', 'tag-restore'],
+    merge: ['分支合并', 'tag-merge'],
+  };
+  const [label, cls] = map[action] || [action, 'tag-update'];
+  return `<span class="tag ${cls}">${label}</span>`;
+}
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+function switchTab(name) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'tab-' + name));
+}
+
+function openConflictFilter() {
+  switchTab('nodes');
+  document.getElementById('node-filter-kind').value = 'conflicts';
+  renderNodes();
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(txt || res.statusText);
+  }
+  const ct = res.headers.get('content-type') || '';
+  if (ct.includes('application/json')) return res.json();
+  return res.text();
+}
+
+async function refreshAll() {
+  try {
+    const [info, memos, files, nodes, peers] = await Promise.all([
+      api('/api/info'),
+      api('/api/memos'),
+      api('/api/files'),
+      api('/api/nodes?limit=250'),
+      api('/api/peers'),
+    ]);
+    state.info = info;
+    state.memos = memos;
+    state.files = files;
+    state.nodes = nodes;
+    state.peers = peers;
+    renderHeader();
+    renderMemoList();
+    renderFiles();
+    renderNodes();
+    renderPeers();
+    if (!state.githubReleases) {
+      refreshGithubReleases(false);
+    } else {
+      renderInstallView();
+      renderGithubReleases();
+    }
+    if (state.currentDagItemKey && document.getElementById('dag-modal').classList.contains('open')) {
+      openDagModal(state.currentDagItemKey);
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function renderHeader() {
+  const i = state.info;
+  if (!i) return;
+  document.getElementById('pill-device').innerHTML = `${osBadge(i.os_name)} <strong>${esc(i.node_name)}</strong> <span class="mono">:${i.p2p_port}</span>`;
+  document.getElementById('pill-version').textContent = `v${i.app_version} (${i.platform})`;
+  document.getElementById('pill-cluster').textContent = `Cluster: ${i.cluster_id}`;
+  document.getElementById('shared-dir-hint').textContent = `本地共享文件夹: ${i.shared_dir}`;
+  document.getElementById('cnt-memos').textContent = i.stats.memos;
+  document.getElementById('cnt-files').textContent = i.stats.files;
+  document.getElementById('cnt-nodes').textContent = i.stats.nodes;
+  document.getElementById('cnt-peers').textContent = i.stats.peers;
+
+  const upill = document.getElementById('pill-update');
+  const us = i.update_status;
+  if (us && us.state && us.state !== 'up_to_date') {
+    upill.style.display = 'inline-flex';
+    upill.textContent = `⬆️ ${us.state}${us.latest_seen_version ? ' v' + us.latest_seen_version : ''}`;
+  } else {
+    upill.style.display = 'none';
+  }
+
+  const cpill = document.getElementById('pill-conflicts');
+  if (i.stats.conflicts > 0) {
+    cpill.style.display = 'inline-flex';
+    cpill.textContent = `⚠️ ${i.stats.conflicts} 个分支冲突`;
+  } else {
+    cpill.style.display = 'none';
+  }
+
+  renderUpdatesCard();
+  renderInstallView();
+
+  document.getElementById('cli-example').textContent =
+`# Linux / macOS:
+./meshnote --name my-mac --secret <你的房间密钥> --p2p-port 47778
+
+# Windows PowerShell:
+.\\meshnote.exe --name my-win --secret <你的房间密钥> --p2p-port 47778
+
+# 若局域网禁用了 UDP 广播，可手动指定对端:
+./meshnote --secret <你的房间密钥> --peer 192.168.1.25:${i.p2p_port}`;
+}
+
+// ---- MEMOS ----
+function renderMemoList() {
+  const q = document.getElementById('memo-search').value.trim().toLowerCase();
+  const showDeleted = document.getElementById('show-deleted-memos').checked;
+  const listEl = document.getElementById('memo-list');
+  const filtered = state.memos.filter(m => {
+    if (!showDeleted && m.deleted) return false;
+    if (!q) return true;
+    return m.title.toLowerCase().includes(q)
+      || m.content.toLowerCase().includes(q)
+      || m.tags.some(t => t.toLowerCase().includes(q));
+  });
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px">暂无备忘录，点击“+ 新建”开始</div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered.map(m => `
+    <div class="memo-card ${m.id === state.selectedMemoId ? 'active' : ''} ${m.conflicted ? 'conflicted' : ''} ${m.deleted ? 'deleted' : ''}"
+         onclick="selectMemo('${esc(m.id)}')">
+      <div class="memo-card-title">
+        <span>${m.pinned ? '📌 ' : ''}${esc(m.title)}</span>
+        ${m.conflicted ? '<span class="tag tag-merge">分叉</span>' : `<span class="mono" style="color:var(--muted)">#${m.node_count}</span>`}
+      </div>
+      <div class="memo-card-sub">
+        <span>${osBadge(m.last_os)} ${esc(m.last_author)}</span>
+        <span>${new Date(m.updated_at_ms).toLocaleTimeString()}</span>
+      </div>
+    </div>
+  `).join('');
+
+  if (state.selectedMemoId) {
+    const cur = state.memos.find(m => m.id === state.selectedMemoId);
+    if (cur) syncEditorBanner(cur);
+  }
+}
+
+function selectMemo(id) {
+  const m = state.memos.find(x => x.id === id);
+  if (!m) return;
+  state.selectedMemoId = m.id;
+  state.memoPinned = m.pinned;
+  document.getElementById('memo-title').value = m.title;
+  document.getElementById('memo-tags').value = m.tags.join(', ');
+  document.getElementById('memo-content').value = m.content;
+  document.getElementById('btn-memo-pin').textContent = m.pinned ? '📌 已置顶' : '📌 置顶';
+  document.getElementById('btn-memo-dag').style.display = 'inline-flex';
+  document.getElementById('memo-node-cnt').textContent = m.node_count;
+  document.getElementById('btn-memo-del').style.display = m.deleted ? 'none' : 'inline-flex';
+  document.getElementById('memo-status-badge').textContent = m.deleted ? '已删除（可从节点恢复）' : `节点 #${m.active_tip.slice(0,8)}`;
+  syncEditorBanner(m);
+  renderMemoPreview();
+  renderMemoList();
+}
+
+function syncEditorBanner(m) {
+  document.getElementById('memo-conflict-banner').style.display = m.conflicted ? 'flex' : 'none';
+}
+
+function newMemo() {
+  state.selectedMemoId = null;
+  state.memoPinned = false;
+  document.getElementById('memo-title').value = '';
+  document.getElementById('memo-tags').value = '';
+  document.getElementById('memo-content').value = '';
+  document.getElementById('btn-memo-pin').textContent = '📌 置顶';
+  document.getElementById('btn-memo-dag').style.display = 'none';
+  document.getElementById('btn-memo-del').style.display = 'none';
+  document.getElementById('memo-conflict-banner').style.display = 'none';
+  document.getElementById('memo-status-badge').textContent = '新建草稿';
+  renderMemoPreview();
+  renderMemoList();
+}
+
+function toggleMemoPin() {
+  state.memoPinned = !state.memoPinned;
+  document.getElementById('btn-memo-pin').textContent = state.memoPinned ? '📌 已置顶' : '📌 置顶';
+}
+
+async function saveCurrentMemo() {
+  const title = document.getElementById('memo-title').value.trim() || '未命名备忘录';
+  const tags = document.getElementById('memo-tags').value.split(',').map(s => s.trim()).filter(Boolean);
+  const content = document.getElementById('memo-content').value;
+  try {
+    const res = await api('/api/memos', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: state.selectedMemoId, title, content, tags, pinned: state.memoPinned }),
+    });
+    state.selectedMemoId = res.memo.id;
+    showToast(`已保存并生成变更节点 #${res.node.id.slice(0,8)}`);
+    await refreshAll();
+    selectMemo(res.memo.id);
+  } catch (e) {
+    showToast('保存失败: ' + e.message);
+  }
+}
+
+async function deleteCurrentMemo() {
+  if (!state.selectedMemoId) return;
+  try {
+    await api('/api/memos/' + encodeURIComponent(state.selectedMemoId), { method: 'DELETE' });
+    showToast('已生成删除变更节点（历史节点仍可恢复）');
+    await refreshAll();
+    newMemo();
+  } catch (e) {
+    showToast('删除失败: ' + e.message);
+  }
+}
+
+function openCurrentMemoDag() {
+  if (!state.selectedMemoId) return;
+  openDagModal('memo:' + state.selectedMemoId);
+}
+
+function renderMemoPreview() {
+  const src = document.getElementById('memo-content').value;
+  document.getElementById('memo-preview').innerHTML = simpleMarkdown(src);
+}
+
+function simpleMarkdown(md) {
+  let html = esc(md);
+  html = html.replace(/```([\s\S]*?)```/g, (_, code) => `<pre><code>${code}</code></pre>`);
+  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+  html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
+  html = html.replace(/^## (.+)$/gm, '<h2>$1</h2>');
+  html = html.replace(/^# (.+)$/gm, '<h1>$1</h1>');
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/^- (.+)$/gm, '• $1<br>');
+  html = html.replace(/\n/g, '<br>');
+  return html || '<span style="color:var(--muted)">Markdown 实时预览区</span>';
+}
+
+// ---- FILES ----
+function renderFiles() {
+  const q = document.getElementById('file-search').value.trim().toLowerCase();
+  const showDel = document.getElementById('show-deleted-files').checked;
+  const tbody = document.getElementById('files-tbody');
+  const rows = state.files.filter(f => {
+    if (!showDel && f.deleted) return false;
+    if (!q) return true;
+    return f.rel_path.toLowerCase().includes(q);
+  });
+
+  if (rows.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:26px">暂无共享文件，可拖拽上传或直接放入本地共享文件夹</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows.map(f => `
+    <tr style="${f.deleted ? 'opacity:0.55' : ''}">
+      <td class="mono">
+        ${f.conflicted ? '<span class="tag tag-merge">⚠️ 分叉冲突</span> ' : ''}
+        ${f.deleted ? '<span class="tag tag-delete">已删除</span> ' : ''}
+        ${esc(f.rel_path)}
+      </td>
+      <td>${fmtBytes(f.size)}</td>
+      <td>
+        <span class="mono">#${f.node_count} 节点</span>
+        ${f.conflicted ? `<span class="mono" style="color:var(--amber)"> (${f.tips.length} tips)</span>` : ''}
+      </td>
+      <td>${osBadge(f.last_os)} ${esc(f.last_author)}</td>
+      <td style="color:var(--muted)">${fmtTime(f.updated_at_ms)}</td>
+      <td style="text-align:right;white-space:nowrap">
+        ${!f.deleted && f.is_text ? `<button class="sm" onclick="openEditTextFile('${esc(f.rel_path)}')">✏️ 编辑</button>` : ''}
+        ${!f.deleted ? `<a href="/api/files/download?path=${encodeURIComponent(f.rel_path)}" style="text-decoration:none"><button class="sm">⬇️ 下载</button></a>` : ''}
+        <button class="sm ${f.conflicted ? 'warn' : ''}" onclick="openDagModal('${esc(f.item_key)}')">🌿 变更节点</button>
+        ${!f.deleted ? `<button class="danger sm" onclick="deleteFile('${esc(f.rel_path)}')">🗑</button>` : ''}
+      </td>
+    </tr>
+  `).join('');
+}
+
+async function handleFilePicker(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  const folder = document.getElementById('upload-folder').value.trim();
+  const fd = new FormData();
+  if (folder) fd.append('folder', folder);
+  for (const f of fileList) fd.append('file', f, f.name);
+  try {
+    const res = await api('/api/files/upload', { method: 'POST', body: fd });
+    showToast(`已上传 ${res.nodes.length} 个文件并生成变更节点`);
+    document.getElementById('file-input').value = '';
+    await refreshAll();
+  } catch (e) {
+    showToast('上传失败: ' + e.message);
+  }
+}
+
+async function deleteFile(relPath) {
+  try {
+    await api('/api/files?path=' + encodeURIComponent(relPath), { method: 'DELETE' });
+    showToast('已删除文件并保留变更节点');
+    await refreshAll();
+  } catch (e) {
+    showToast('删除失败: ' + e.message);
+  }
+}
+
+function openNewTextFileModal() {
+  document.getElementById('file-modal-title').textContent = '新建共享文本文件';
+  document.getElementById('file-edit-path').value = '';
+  document.getElementById('file-edit-path').disabled = false;
+  document.getElementById('file-edit-content').value = '';
+  document.getElementById('file-modal').classList.add('open');
+}
+
+async function openEditTextFile(relPath) {
+  try {
+    const content = await api('/api/files/preview?path=' + encodeURIComponent(relPath));
+    document.getElementById('file-modal-title').textContent = '在线编辑文本文件';
+    document.getElementById('file-edit-path').value = relPath;
+    document.getElementById('file-edit-path').disabled = true;
+    document.getElementById('file-edit-content').value = content;
+    document.getElementById('file-modal').classList.add('open');
+  } catch (e) {
+    showToast('读取失败: ' + e.message);
+  }
+}
+
+async function saveTextFileModal() {
+  const path = document.getElementById('file-edit-path').value.trim();
+  const content = document.getElementById('file-edit-content').value;
+  if (!path) { showToast('请输入相对文件路径'); return; }
+  try {
+    const res = await api('/api/files/text', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, content }),
+    });
+    closeModal('file-modal');
+    showToast(`已保存 ${path} (节点 #${res.node.id.slice(0,8)})`);
+    await refreshAll();
+  } catch (e) {
+    showToast('保存失败: ' + e.message);
+  }
+}
+
+// ---- NODES TIMELINE ----
+function renderNodes() {
+  const kindFilter = document.getElementById('node-filter-kind').value;
+  const q = document.getElementById('node-search').value.trim().toLowerCase();
+  const conflictedKeys = new Set([
+    ...state.memos.filter(m => m.conflicted).map(m => m.item_key),
+    ...state.files.filter(f => f.conflicted).map(f => f.item_key),
+  ]);
+
+  const list = state.nodes.filter(n => {
+    if (kindFilter === 'memo' && n.kind !== 'memo') return false;
+    if (kindFilter === 'file' && n.kind !== 'file') return false;
+    if (kindFilter === 'conflicts' && !conflictedKeys.has(n.item_key)) return false;
+    if (!q) return true;
+    return n.item_key.toLowerCase().includes(q)
+      || (n.title || '').toLowerCase().includes(q)
+      || n.author_name.toLowerCase().includes(q)
+      || n.id.toLowerCase().includes(q)
+      || n.summary.toLowerCase().includes(q);
+  });
+
+  const el = document.getElementById('nodes-list');
+  if (list.length === 0) {
+    el.innerHTML = `<div class="card" style="padding:26px;text-align:center;color:var(--muted)">没有匹配的变更节点</div>`;
+    return;
+  }
+
+  el.innerHTML = list.map(n => {
+    const isConflict = conflictedKeys.has(n.item_key);
+    const label = n.kind === 'memo' ? `📝 ${n.title || n.item_key}` : `📁 ${n.item_key.replace(/^file:/,'')}`;
+    const parentsTxt = n.parents.length ? n.parents.map(p => '#' + p.slice(0,6)).join(', ') : 'ROOT';
+    return `
+      <div class="node-card" style="${isConflict ? 'border-color:rgba(245,158,11,0.55)' : ''}">
+        <div style="display:flex;flex-direction:column;gap:5px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            ${actionTag(n.action)}
+            <strong>${esc(label)}</strong>
+            ${isConflict ? '<span class="tag tag-merge">⚠️ 分叉冲突中</span>' : ''}
+            <span class="mono" style="color:var(--muted)">seq #${n.seq} · #${n.id.slice(0,8)}</span>
+          </div>
+          <div style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span>${osBadge(n.author_os)} ${esc(n.author_name)}</span>
+            <span>父节点: <span class="mono">${esc(parentsTxt)}</span></span>
+            <span>变更: <strong style="color:var(--text)">${esc(n.summary)}</strong></span>
+            <span>${fmtTime(n.timestamp_ms)}</span>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="sm" onclick="openDagModal('${esc(n.item_key)}')">🌿 分支图 / 对比 / 回滚</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+// ---- DAG MODAL ----
+async function openDagModal(itemKey) {
+  state.currentDagItemKey = itemKey;
+  document.getElementById('diff-result-wrap').style.display = 'none';
+  document.getElementById('node-preview-wrap').style.display = 'none';
+  try {
+    const dag = await api('/api/items/dag?item_key=' + encodeURIComponent(itemKey));
+    state.currentDagView = dag;
+    document.getElementById('dag-modal-title').textContent = itemKey.startsWith('memo:')
+      ? `备忘录变更 DAG: ${dag.nodes[0]?.title || itemKey}`
+      : `文件变更 DAG: ${itemKey.replace(/^file:/, '')}`;
+    document.getElementById('dag-modal-sub').textContent = `${dag.nodes.length} 个节点 · ${dag.head.tips.length} 个尖端`;
+
+    // Conflict resolution panel
+    const cPanel = document.getElementById('dag-conflict-panel');
+    if (dag.head.conflicted) {
+      cPanel.style.display = 'block';
+      document.getElementById('dag-conflict-tips').innerHTML = dag.branch_tips.map(t => `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;background:#0d1320;border:1px solid var(--border);border-radius:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="mono" style="color:var(--amber)">#${t.id.slice(0,8)} (seq #${t.seq})</span>
+            ${osBadge(t.author_os)} <strong>${esc(t.author_name)}</strong>
+            <span style="color:var(--muted)">${fmtTime(t.timestamp_ms)}</span>
+            <span>${esc(t.summary)}</span>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button class="sm" onclick="previewNodeContent('${t.id}')">👁 查看内容</button>
+            <button class="primary sm" onclick="resolveConflictWith('${t.id}')">✅ 采用此分支合并</button>
+          </div>
+        </div>
+      `).join('');
+    } else {
+      cPanel.style.display = 'none';
+    }
+
+    renderDagSvg(dag);
+
+    // Populate diff selectors
+    const opts = dag.nodes.map(n => `<option value="${n.id}">seq #${n.seq} (#${n.id.slice(0,6)} ${esc(n.author_name)})</option>`).join('');
+    const selA = document.getElementById('diff-select-a');
+    const selB = document.getElementById('diff-select-b');
+    selA.innerHTML = opts;
+    selB.innerHTML = opts;
+    if (dag.nodes.length >= 2) {
+      selA.value = dag.nodes[1].id;
+      selB.value = dag.nodes[0].id;
+    }
+
+    // Nodes table
+    const tipSet = new Set(dag.head.tips);
+    document.getElementById('dag-nodes-tbody').innerHTML = dag.nodes.map(n => `
+      <tr>
+        <td class="mono">
+          seq #${n.seq} · #${n.id.slice(0,8)}
+          ${n.id === dag.head.active_tip ? '<span class="tag tag-create">当前</span>' : (tipSet.has(n.id) ? '<span class="tag tag-merge">分支尖端</span>' : '')}
+        </td>
+        <td>${actionTag(n.action)}</td>
+        <td>${osBadge(n.author_os)} ${esc(n.author_name)}</td>
+        <td class="mono">${n.parents.length ? n.parents.map(p => '#' + p.slice(0,6)).join(', ') : 'ROOT'}</td>
+        <td>${esc(n.summary)}</td>
+        <td style="color:var(--muted)">${fmtTime(n.timestamp_ms)}</td>
+        <td style="text-align:right;white-space:nowrap">
+          <button class="sm" onclick="previewNodeContent('${n.id}')">👁 内容</button>
+          ${n.parents[0] ? `<button class="sm" onclick="diffPair('${n.parents[0]}','${n.id}')">🔍 对比父节点</button>` : ''}
+          ${n.id !== dag.head.active_tip ? `<button class="warn sm" onclick="rollbackToNode('${n.id}')">⏪ 回滚到此节点</button>` : ''}
+        </td>
+      </tr>
+    `).join('');
+
+    document.getElementById('dag-modal').classList.add('open');
+  } catch (e) {
+    showToast('加载 DAG 失败: ' + e.message);
+  }
+}
+
+function renderDagSvg(dag) {
+  // Layout nodes left-to-right by seq, stacked vertically for branches sharing a seq
+  const bySeq = new Map();
+  const sorted = [...dag.nodes].sort((a, b) => a.seq - b.seq || a.timestamp_ms - b.timestamp_ms);
+  for (const n of sorted) {
+    if (!bySeq.has(n.seq)) bySeq.set(n.seq, []);
+    bySeq.get(n.seq).push(n);
+  }
+  const seqs = [...bySeq.keys()].sort((a, b) => a - b);
+  const pos = new Map();
+  let maxRows = 1;
+  seqs.forEach((s, colIdx) => {
+    const col = bySeq.get(s);
+    maxRows = Math.max(maxRows, col.length);
+    col.forEach((n, rowIdx) => {
+      pos.set(n.id, { x: 85 + colIdx * 165, y: 46 + rowIdx * 68, node: n });
+    });
+  });
+  const w = Math.max(520, seqs.length * 165 + 40);
+  const h = Math.max(100, maxRows * 68 + 30);
+  const tipSet = new Set(dag.head.tips);
+
+  let edgesSvg = '';
+  for (const n of sorted) {
+    const p2 = pos.get(n.id);
+    for (const pid of n.parents) {
+      const p1 = pos.get(pid);
+      if (p1 && p2) {
+        edgesSvg += `<path d="M ${p1.x + 62} ${p1.y} C ${(p1.x + p2.x)/2} ${p1.y}, ${(p1.x + p2.x)/2} ${p2.y}, ${p2.x - 62} ${p2.y}" stroke="#475569" stroke-width="2" fill="none"/>`;
+      }
+    }
+  }
+
+  let nodesSvg = '';
+  for (const [id, info] of pos.entries()) {
+    const n = info.node;
+    const isTip = tipSet.has(id);
+    const isActive = id === dag.head.active_tip;
+    const stroke = isActive ? '#22c55e' : (isTip ? '#f59e0b' : '#334155');
+    nodesSvg += `
+      <g transform="translate(${info.x - 62}, ${info.y - 22})" style="cursor:pointer" onclick="previewNodeContent('${id}')">
+        <rect width="124" height="44" rx="8" fill="#162033" stroke="${stroke}" stroke-width="${isTip ? 2.2 : 1.2}"/>
+        <text x="8" y="17" fill="#e2e8f0" font-size="11" font-family="monospace">#${n.seq} ${id.slice(0,6)}</text>
+        <text x="8" y="34" fill="#94a3b8" font-size="10">${esc(n.author_name.slice(0,14))}</text>
+      </g>
+    `;
+  }
+
+  document.getElementById('dag-svg-wrap').innerHTML = `<svg width="${w}" height="${h}">${edgesSvg}${nodesSvg}</svg>`;
+}
+
+async function previewNodeContent(nodeId) {
+  try {
+    const data = await api(`/api/nodes/${encodeURIComponent(nodeId)}/content`);
+    document.getElementById('node-preview-title').textContent = `节点 #${nodeId.slice(0,8)} (seq #${data.node.seq}) 快照内容`;
+    document.getElementById('node-preview-body').textContent = data.deleted
+      ? '[该节点记录为：已删除状态]'
+      : (data.is_text ? data.text : `[二进制文件，大小 ${fmtBytes(data.node.size)}]`);
+    document.getElementById('node-preview-wrap').style.display = 'block';
+  } catch (e) {
+    showToast('读取节点内容失败: ' + e.message);
+  }
+}
+
+async function runSelectedDiff() {
+  const a = document.getElementById('diff-select-a').value;
+  const b = document.getElementById('diff-select-b').value;
+  if (!a || !b) return;
+  await diffPair(a, b);
+}
+
+async function diffPair(a, b) {
+  try {
+    const diff = await api(`/api/diff?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`);
+    document.getElementById('diff-result-title').textContent = `差异对比: #${a.slice(0,6)} (seq #${diff.node_a.seq}) → #${b.slice(0,6)} (seq #${diff.node_b.seq})`;
+    document.getElementById('diff-result-summary').textContent = diff.summary;
+    const container = document.getElementById('diff-lines');
+    if (!diff.is_text) {
+      container.innerHTML = `<div style="padding:12px;color:var(--muted)">${esc(diff.summary)}</div>`;
+    } else {
+      container.innerHTML = diff.lines.map(l => {
+        const sym = l.tag === 'insert' ? '+' : (l.tag === 'delete' ? '-' : ' ');
+        return `<div class="diff-line ${l.tag}"><span>${l.old_line ?? ''}</span><span>${l.new_line ?? ''}</span><span>${sym}</span><span>${esc(l.text)}</span></div>`;
+      }).join('') || `<div style="padding:12px;color:var(--muted)">两个节点文本内容完全一致</div>`;
+    }
+    document.getElementById('diff-result-wrap').style.display = 'block';
+  } catch (e) {
+    showToast('对比失败: ' + e.message);
+  }
+}
+
+async function rollbackToNode(targetId) {
+  if (!state.currentDagItemKey) return;
+  try {
+    const res = await api('/api/items/rollback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ item_key: state.currentDagItemKey, target_node_id: targetId }),
+    });
+    showToast(`已创建回滚节点 #${res.node.id.slice(0,8)}，原历史节点全部保留`);
+    await refreshAll();
+    if (state.selectedMemoId && state.currentDagItemKey === 'memo:' + state.selectedMemoId) {
+      selectMemo(state.selectedMemoId);
+    }
+  } catch (e) {
+    showToast('回滚失败: ' + e.message);
+  }
+}
+
+async function resolveConflictWith(chosenId) {
+  if (!state.currentDagItemKey) return;
+  const keepCopy = document.getElementById('keep-copy-checkbox').checked;
+  try {
+    const res = await api('/api/items/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        item_key: state.currentDagItemKey,
+        chosen_node_id: chosenId,
+        keep_other_as_copy: keepCopy,
+      }),
+    });
+    showToast(`已生成合并节点 #${res.node.id.slice(0,8)} 并同步给所有设备`);
+    await refreshAll();
+    if (state.selectedMemoId && state.currentDagItemKey === 'memo:' + state.selectedMemoId) {
+      selectMemo(state.selectedMemoId);
+    }
+  } catch (e) {
+    showToast('解决冲突失败: ' + e.message);
+  }
+}
+
+function closeModal(id) {
+  document.getElementById(id).classList.remove('open');
+}
+
+// ---- PEERS & UPDATES ----
+function renderPeers() {
+  const tbody = document.getElementById('peers-tbody');
+  if (state.peers.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:26px">暂未发现其他节点。请确保同局域网设备使用了相同的 --secret 启动，或上方手动添加 IP:端口。</td></tr>`;
+    return;
+  }
+  const myVer = state.info?.app_version || '';
+  tbody.innerHTML = state.peers.map(p => `
+    <tr>
+      <td><strong>${esc(p.node_name)}</strong> <span class="mono" style="color:var(--muted)">(${p.node_id.slice(0,8)})</span></td>
+      <td>${osBadge(p.os_name)} <span class="mono" style="color:var(--muted)">${esc(p.platform || p.os_name)}</span></td>
+      <td><span class="pill ${p.app_version && p.app_version !== myVer ? 'conflict' : 'ok'} mono">v${esc(p.app_version || '0.0.0')}</span></td>
+      <td class="mono">${esc(p.addr)}</td>
+      <td><span class="pill">${esc(p.discovered_via)}</span></td>
+      <td><span class="pill ${p.status === 'online' ? 'ok' : ''}">${esc(p.status)}</span></td>
+      <td style="color:var(--muted)">${fmtTime(p.last_sync_ms || p.last_seen_ms)}</td>
+    </tr>
+  `).join('');
+}
+
+function renderUpdatesCard() {
+  const us = state.info?.update_status;
+  if (!us) return;
+  const pill = document.getElementById('update-status-pill');
+  pill.textContent = `${us.state} · v${us.current_version}`;
+  pill.className = 'pill ' + (us.state === 'up_to_date' ? 'ok' : 'conflict');
+  let txt = `当前运行版本: v${us.current_version} (${us.platform}) · 自动更新: ${us.auto_update_enabled ? '已开启' : '已关闭'}`;
+  if (us.latest_seen_version) {
+    txt += ` · 发现局域网更高版本: v${us.latest_seen_version} (${us.latest_seen_peer || '-'})`;
+  }
+  if (us.last_error) {
+    txt += ` · 最近错误: ${us.last_error}`;
+  }
+  document.getElementById('update-summary-text').textContent = txt;
+  const list = document.getElementById('update-artifacts-list');
+  list.innerHTML = (us.available_artifacts || []).map(a =>
+    `<span class="pill mono">v${esc(a.version)} · ${esc(a.platform)} · ${fmtBytes(a.size)}</span>`
+  ).join('') || `<span style="color:var(--muted);font-size:12px">暂无已索引的可分发二进制</span>`;
+}
+
+function copyFromBtn(btn) {
+  copyText(btn.getAttribute('data-copy') || '');
+}
+
+function copyText(txt) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => showToast('已复制到剪贴板')).catch(() => showToast(txt));
+  } else {
+    showToast(txt);
+  }
+}
+
+function detectVisitorOs() {
+  const ua = (navigator.userAgent || '').toLowerCase();
+  if (ua.includes('win')) return 'windows';
+  if (ua.includes('mac')) return 'macos';
+  if (ua.includes('linux') || ua.includes('x11')) return 'linux';
+  return 'unknown';
+}
+
+function renderInstallView() {
+  const i = state.info;
+  if (!i) return;
+
+  const visitorOs = detectVisitorOs();
+  const osLabels = { windows: 'Windows', macos: 'macOS', linux: 'Linux', unknown: '通用系统' };
+  document.getElementById('detected-visitor-os').textContent = `当前浏览器系统: ${osLabels[visitorOs]}`;
+
+  const curHost = location.host;
+  const primaryLanIp = (i.lan_ips && i.lan_ips[0]) || null;
+  const lanUrls = [];
+  if (location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') {
+    lanUrls.push(location.origin);
+  }
+  for (const ip of (i.lan_ips || [])) {
+    const u = `http://${ip}:${i.http_port}`;
+    if (!lanUrls.includes(u)) lanUrls.push(u);
+  }
+  if (lanUrls.length === 0) lanUrls.push(location.origin);
+
+  const preferredBase = (location.hostname !== '127.0.0.1' && location.hostname !== 'localhost')
+    ? location.origin
+    : (primaryLanIp ? `http://${primaryLanIp}:${i.http_port}` : location.origin);
+
+  document.getElementById('lan-urls-list').innerHTML = lanUrls.map(u => `
+    <span class="pill ok mono" style="padding:6px 12px;font-size:13px">${esc(u)}</span>
+    <button class="sm" onclick="copyText('${esc(u)}')">📋 复制地址</button>
+  `).join('');
+
+  const artifacts = (i.update_status && i.update_status.available_artifacts) || [];
+  const hasPlat = p => artifacts.find(a => a.platform === p);
+  const ghAssetFor = p => {
+    const rels = (state.githubReleases && state.githubReleases.releases) || [];
+    for (const r of rels) {
+      const hit = (r.assets || []).find(a => a.platform === p);
+      if (hit) return { version: r.version, asset: hit };
+    }
+    return null;
+  };
+
+  const dlBtn = (plat, label) => {
+    const art = hasPlat(plat);
+    if (art) {
+      return `<a href="/api/install/download?platform=${encodeURIComponent(plat)}" style="text-decoration:none"><button class="primary sm">⬇️ 下载 ${esc(label)} (v${esc(art.version)} · ${fmtBytes(art.size)})</button></a>`;
+    }
+    const gh = ghAssetFor(plat);
+    if (gh) {
+      return `<a href="/api/install/download?platform=${encodeURIComponent(plat)}" style="text-decoration:none"><button class="primary sm">⬇️ 安装 ${esc(label)} (GitHub v${esc(gh.version)} · ${fmtBytes(gh.asset.size)})</button></a>
+              <a href="${esc(gh.asset.download_url)}" target="_blank" style="text-decoration:none"><button class="sm">🔗 GitHub 直链</button></a>`;
+    }
+    return `<button class="sm" disabled style="opacity:0.5;cursor:not-allowed" title="等待 GitHub Actions 打包完成或手动上传">⏳ ${esc(label)}（待发布/上传）</button>`;
+  };
+
+  const psCmd = `irm '${preferredBase}/install.ps1' | iex`;
+  const shCmd = `curl -fsSL '${preferredBase}/install.sh' | bash`;
+
+  const cards = [
+    {
+      os: 'windows',
+      title: '🪟 Windows (Win10 / Win11)',
+      highlight: visitorOs === 'windows',
+      body: `
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <a href="/install.cmd" style="text-decoration:none"><button class="primary">⚡ 点击下载一键安装并同步 (.cmd)</button></a>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${dlBtn('windows-x86_64', 'Windows x64 (.exe)')}
+            ${dlBtn('windows-aarch64', 'Windows ARM64 (.exe)')}
+          </div>
+          <div style="font-size:12px;color:var(--muted)">或直接在 PowerShell 执行一行命令自动安装并同步：</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <code class="mono" style="flex:1;background:#0a0f1a;border:1px solid var(--border);padding:8px;border-radius:6px;overflow-x:auto">${esc(psCmd)}</code>
+            <button class="sm" data-copy="${esc(psCmd)}" onclick="copyFromBtn(this)">📋 复制</button>
+          </div>
+        </div>
+      `
+    },
+    {
+      os: 'macos',
+      title: '🍎 macOS (Apple Silicon / Intel)',
+      highlight: visitorOs === 'macos',
+      body: `
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <a href="/install.sh?download=1" style="text-decoration:none"><button class="primary">⚡ 下载一键安装脚本 (meshnote-join.sh)</button></a>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${dlBtn('macos-aarch64', 'macOS Apple Silicon (M1-M4)')}
+            ${dlBtn('macos-x86_64', 'macOS Intel (x64)')}
+          </div>
+          <div style="font-size:12px;color:var(--muted)">终端执行一行命令自动下载、授权、入群并立即同步数据：</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <code class="mono" style="flex:1;background:#0a0f1a;border:1px solid var(--border);padding:8px;border-radius:6px;overflow-x:auto">${esc(shCmd)}</code>
+            <button class="sm" data-copy="${esc(shCmd)}" onclick="copyFromBtn(this)">📋 复制</button>
+          </div>
+        </div>
+      `
+    },
+    {
+      os: 'linux',
+      title: '🐧 Linux (x86_64 / ARM64)',
+      highlight: visitorOs === 'linux',
+      body: `
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <a href="/install.sh?download=1" style="text-decoration:none"><button class="primary">⚡ 下载一键安装脚本 (meshnote-join.sh)</button></a>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${dlBtn('linux-x86_64', 'Linux x86_64')}
+            ${dlBtn('linux-aarch64', 'Linux ARM64')}
+          </div>
+          <div style="font-size:12px;color:var(--muted)">终端执行一行命令自动下载、启动守护进程并立即同步：</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <code class="mono" style="flex:1;background:#0a0f1a;border:1px solid var(--border);padding:8px;border-radius:6px;overflow-x:auto">${esc(shCmd)}</code>
+            <button class="sm" data-copy="${esc(shCmd)}" onclick="copyFromBtn(this)">📋 复制</button>
+          </div>
+        </div>
+      `
+    }
+  ];
+
+  // Put detected visitor OS card first
+  cards.sort((a, b) => (b.highlight ? 1 : 0) - (a.highlight ? 1 : 0));
+
+  document.getElementById('install-cards-grid').innerHTML = cards.map(c => `
+    <div class="card" style="${c.highlight ? 'border-color:var(--green);box-shadow:0 0 0 1px rgba(34,197,94,0.25)' : ''}">
+      <div class="card-header">
+        <strong>${c.title}</strong>
+        ${c.highlight ? '<span class="pill ok">✅ 推荐（当前系统）</span>' : ''}
+      </div>
+      <div style="padding:14px 16px">${c.body}</div>
+    </div>
+  `).join('');
+}
+
+async function refreshGithubReleases(force) {
+  try {
+    const data = await api('/api/github/releases?refresh=' + (force ? 'true' : 'false'));
+    state.githubReleases = data;
+    renderInstallView();
+    renderGithubReleases();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function cacheGithubAsset(version, platform, downloadUrl) {
+  showToast(`正在从 GitHub 下载并缓存 ${platform} (v${version})...`);
+  try {
+    await api('/api/github/cache', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version, platform, download_url: downloadUrl }),
+    });
+    showToast(`已缓存 v${version} (${platform}) 到本地节点，局域网设备可直接高速下载与自动更新`);
+    await refreshAll();
+  } catch (e) {
+    showToast('缓存失败: ' + e.message);
+  }
+}
+
+function renderGithubReleases() {
+  const data = state.githubReleases;
+  const repo = (state.info && state.info.github_repo) || 'elianshi/meshnote';
+  const linkEl = document.getElementById('gh-repo-link');
+  if (linkEl) {
+    linkEl.textContent = repo;
+    linkEl.href = `https://github.com/${repo}/releases`;
+  }
+  const el = document.getElementById('gh-releases-body');
+  if (!el) return;
+  if (!data) {
+    el.innerHTML = `<div style="color:var(--muted)">正在加载...</div>`;
+    return;
+  }
+  if (!data.releases || data.releases.length === 0) {
+    el.innerHTML = `<div style="color:var(--muted)">暂无 GitHub Release 记录${data.error ? '（' + esc(data.error) + '）' : '（等待 GitHub Actions 打包发布首个版本）'}</div>`;
+    return;
+  }
+  const localArts = (state.info?.update_status?.available_artifacts) || [];
+  const isCached = (ver, plat) => localArts.some(a => a.version === ver && a.platform === plat);
+
+  el.innerHTML = (data.error ? `<div class="pill conflict" style="align-self:flex-start">${esc(data.error)}</div>` : '') +
+    data.releases.map(r => `
+      <div style="border:1px solid var(--border);border-radius:8px;padding:12px;background:#0d1320;display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div>
+            <strong style="font-size:15px">${esc(r.name)}</strong>
+            <span class="pill ok mono" style="margin-left:6px">${esc(r.tag_name)}</span>
+            ${r.prerelease ? '<span class="pill conflict">Pre-release</span>' : ''}
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span style="font-size:12px;color:var(--muted)">${r.published_at ? new Date(r.published_at).toLocaleString() : ''}</span>
+            <a href="${esc(r.html_url)}" target="_blank" style="text-decoration:none"><button class="sm">🔗 GitHub Release</button></a>
+          </div>
+        </div>
+        ${r.body ? `<div style="font-size:12px;color:var(--muted);white-space:pre-wrap">${esc(r.body)}</div>` : ''}
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${(r.assets || []).map(a => {
+            const cached = a.platform && isCached(r.version, a.platform);
+            return `
+              <div style="display:inline-flex;align-items:center;gap:4px;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:4px 8px">
+                <a href="${esc(a.download_url)}" target="_blank" class="mono" style="color:var(--text);text-decoration:none">⬇️ ${esc(a.name)} (${fmtBytes(a.size)} · ${a.download_count} 次)</a>
+                ${a.platform ? (cached
+                  ? `<span class="pill ok" style="padding:1px 6px;font-size:11px">已缓存</span>`
+                  : `<button class="sm" style="padding:2px 7px;font-size:11px" onclick="cacheGithubAsset('${esc(r.version)}','${esc(a.platform)}','${esc(a.download_url)}')">📥 缓存到局域网</button>`)
+                : ''}
+              </div>
+            `;
+          }).join('') || '<span style="font-size:12px;color:var(--muted)">该 Release 暂无二进制附件</span>'}
+        </div>
+      </div>
+    `).join('');
+}
+
+async function checkUpdatesNow() {
+  try {
+    const res = await api('/api/updates/check', { method: 'POST' });
+    showToast(`版本检查完成: ${res.status.state}`);
+    await refreshAll();
+  } catch (e) {
+    showToast('版本检查失败: ' + e.message);
+  }
+}
+
+async function uploadUpdateBundle() {
+  const ver = document.getElementById('upd-version').value.trim();
+  const plat = document.getElementById('upd-platform').value;
+  const fileEl = document.getElementById('upd-file');
+  if (!ver || !fileEl.files.length) {
+    showToast('请填写版本号并选择二进制安装包');
+    return;
+  }
+  const fd = new FormData();
+  fd.append('version', ver);
+  fd.append('platform', plat);
+  fd.append('file', fileEl.files[0]);
+  try {
+    const res = await api('/api/updates/upload', { method: 'POST', body: fd });
+    showToast(`已发布 v${res.artifact.version} (${res.artifact.platform})，同平台低版本节点将自动拉取更新`);
+    fileEl.value = '';
+    await refreshAll();
+  } catch (e) {
+    showToast('上传失败: ' + e.message);
+  }
+}
+
+async function addManualPeer() {
+  const addr = document.getElementById('manual-peer-addr').value.trim();
+  if (!addr) return;
+  try {
+    const res = await api('/api/peers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ addr }),
+    });
+    showToast(`已连接对端并同步 ${res.new_nodes} 个新节点`);
+    document.getElementById('manual-peer-addr').value = '';
+    await refreshAll();
+  } catch (e) {
+    showToast('连接对端失败: ' + e.message);
+  }
+}
+
+async function triggerSync() {
+  try {
+    const res = await api('/api/sync', { method: 'POST' });
+    showToast(`同步完成，拉取 ${res.new_nodes} 个新变更节点`);
+    await refreshAll();
+  } catch (e) {
+    showToast('同步触发失败: ' + e.message);
+  }
+}
+
+// Drag & Drop files
+const dz = document.getElementById('file-dropzone');
+dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dragover'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+dz.addEventListener('drop', e => {
+  e.preventDefault();
+  dz.classList.remove('dragover');
+  handleFilePicker(e.dataTransfer.files);
+});
+
+// WebSocket live updates
+function connectWs() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  const pill = document.getElementById('pill-ws');
+  ws.onopen = () => {
+    pill.textContent = 'WS: 实时已连接';
+    pill.classList.add('ok');
+  };
+  ws.onmessage = ev => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'sync_completed') {
+        showToast(`已同步来自 ${msg.peer_name} 的 ${msg.new_nodes} 个变更节点`);
+      } else if (msg.type === 'workspace_updated' && msg.conflicted) {
+        showToast('⚠️ 收到并发变更，已保留分叉节点等待查看');
+      } else if (msg.type === 'update_status_changed') {
+        showToast(`🚀 版本更新状态: ${msg.state}${msg.version ? ' (v' + msg.version + ')' : ''}`);
+      }
+    } catch {}
+    refreshAll();
+  };
+  ws.onclose = () => {
+    pill.textContent = 'WS: 重连中...';
+    pill.classList.remove('ok');
+    setTimeout(connectWs, 1500);
+  };
+}
+
+renderMemoPreview();
+refreshAll().then(() => {
+  if (!state.selectedMemoId && state.memos.length > 0) {
+    const first = state.memos.find(m => !m.deleted);
+    if (first) selectMemo(first.id);
+  }
+});
+connectWs();
+</script>
+</body>
+</html>

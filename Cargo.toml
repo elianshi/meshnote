@@ -1,0 +1,37 @@
+[package]
+name = "meshnote"
+version = "0.2.0"
+edition = "2021"
+description = "Cross-platform LAN P2P shared files & memos system with immutable DAG change nodes"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws", "multipart"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+rand = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+notify = "6"
+walkdir = "2"
+socket2 = { version = "0.5", features = ["all"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+similar = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower-http = { version = "0.5", features = ["cors"] }
+anyhow = "1"
+thiserror = "1"
+bytes = "1"
+futures = "0.3"
+mime_guess = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }

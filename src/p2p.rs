@@ -1,0 +1,1252 @@
+use crate::crypto::{
+    sign_beacon, sign_handshake, verify_beacon, verify_handshake, SessionCipher,
+};
+use crate::dag::{is_valid_sha256_hex, ChangeNode};
+use crate::updater::{is_higher_version, UpdateArtifactInfo, UpdateManager};
+use crate::workspace::{WorkspaceEvent, WorkspaceManager};
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, RwLock};
+use uuid::Uuid;
+
+const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 88);
+const MAX_HANDSHAKE_FRAME: usize = 64 * 1024;
+const MAX_WIRE_FRAME: usize = 16 * 1024 * 1024;
+const BLOB_CHUNK_SIZE: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub node_id: String,
+    pub node_name: String,
+    pub os_name: String,
+    pub platform: String,
+    pub app_version: String,
+    pub addr: String,
+    pub p2p_port: u16,
+    pub http_port: u16,
+    pub status: String,
+    pub discovered_via: String,
+    pub last_seen_ms: i64,
+    pub last_sync_ms: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiscoveryBeacon {
+    cluster_id: String,
+    node_id: String,
+    node_name: String,
+    os_name: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    app_version: String,
+    p2p_port: u16,
+    http_port: u16,
+    timestamp_ms: i64,
+    hmac: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HandshakeInit {
+    cluster_id: String,
+    node_id: String,
+    node_name: String,
+    os_name: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    app_version: String,
+    p2p_port: u16,
+    http_port: u16,
+    nonce: [u8; 32],
+    hmac: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HandshakeAck {
+    cluster_id: String,
+    node_id: String,
+    node_name: String,
+    os_name: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    app_version: String,
+    p2p_port: u16,
+    http_port: u16,
+    nonce: [u8; 32],
+    hmac: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireMsg {
+    GetInventory,
+    Inventory { node_ids: Vec<String> },
+    GetNodes { ids: Vec<String> },
+    Nodes { nodes: Vec<ChangeNode> },
+    GetBlob { hash: String },
+    BlobHeader { hash: String, total_size: u64, found: bool },
+    BlobChunk { data: Vec<u8> },
+    CheckMissingBlobs { hashes: Vec<String> },
+    MissingBlobs { hashes: Vec<String> },
+    PutBlobHeader { hash: String, total_size: u64 },
+    PutNodes { nodes: Vec<ChangeNode> },
+    GetUpdateArtifact { platform: String },
+    UpdateArtifactOffer { info: Option<UpdateArtifactInfo> },
+    GetUpdateBinary { version: String, platform: String },
+    Ack { ok: bool, message: Option<String> },
+    Done,
+}
+
+pub struct P2pEngine {
+    pub workspace: Arc<WorkspaceManager>,
+    pub updater: Arc<UpdateManager>,
+    pub actual_p2p_port: RwLock<u16>,
+    peers_by_id: RwLock<HashMap<String, PeerInfo>>,
+    manual_addrs: RwLock<HashSet<String>>,
+    sync_locks: Mutex<HashSet<String>>,
+}
+
+impl P2pEngine {
+    pub fn new(workspace: Arc<WorkspaceManager>, updater: Arc<UpdateManager>) -> Arc<Self> {
+        let initial_p2p = workspace.config.p2p_port;
+        let mut initial_manual = HashSet::new();
+        for p in &workspace.config.initial_peers {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                initial_manual.insert(trimmed.to_string());
+            }
+        }
+        Arc::new(Self {
+            workspace,
+            updater,
+            actual_p2p_port: RwLock::new(initial_p2p),
+            peers_by_id: RwLock::new(HashMap::new()),
+            manual_addrs: RwLock::new(initial_manual),
+            sync_locks: Mutex::new(HashSet::new()),
+        })
+    }
+
+    pub async fn p2p_port(&self) -> u16 {
+        *self.actual_p2p_port.read().await
+    }
+
+    pub async fn list_peers(&self) -> Vec<PeerInfo> {
+        let now = Utc::now().timestamp_millis();
+        let mut peers: Vec<PeerInfo> = self
+            .peers_by_id
+            .read()
+            .await
+            .values()
+            .cloned()
+            .map(|mut p| {
+                if now - p.last_seen_ms > 25_000 && p.status == "online" {
+                    p.status = "stale".to_string();
+                }
+                p
+            })
+            .collect();
+        peers.sort_by(|a, b| a.node_name.cmp(&b.node_name).then_with(|| a.addr.cmp(&b.addr)));
+        peers
+    }
+
+    pub async fn add_manual_peer(self: &Arc<Self>, addr: String) -> Result<usize> {
+        let trimmed = addr.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(anyhow!("empty peer address"));
+        }
+        self.manual_addrs.write().await.insert(trimmed.clone());
+        self.sync_with_addr(&trimmed, "manual").await
+    }
+
+    pub async fn start(self: &Arc<Self>) -> Result<u16> {
+        let bind_addr = format!("0.0.0.0:{}", self.workspace.config.p2p_port);
+        let listener = bind_tcp_listener_with_retry(
+            &bind_addr,
+            self.workspace.config.wait_bind,
+        )
+        .await?;
+        let local_port = listener.local_addr()?.port();
+        *self.actual_p2p_port.write().await = local_port;
+        tracing::info!("P2P TCP server listening on 0.0.0.0:{}", local_port);
+
+        // 1. Accept inbound P2P connections
+        let eng_accept = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, remote_addr)) => {
+                        let eng = Arc::clone(&eng_accept);
+                        tokio::spawn(async move {
+                            if let Err(e) = eng.handle_inbound(stream, remote_addr).await {
+                                tracing::debug!("Inbound P2P session from {} ended: {}", remote_addr, e);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("P2P accept error: {}", e);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        });
+
+        // 2. UDP LAN discovery (unless disabled)
+        if !self.workspace.config.no_discovery {
+            self.spawn_udp_discovery(local_port);
+        }
+
+        // 3. Immediate sync trigger on local commits + periodic anti-entropy & version check loop
+        let eng_sync = Arc::clone(self);
+        let mut rx = self.workspace.local_commit_tx.subscribe();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            eng_sync.sync_all_peers().await;
+
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        eng_sync.sync_all_peers().await;
+                    }
+                    res = rx.recv() => {
+                        if res.is_ok() {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            while rx.try_recv().is_ok() {}
+                            eng_sync.sync_all_peers().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(local_port)
+    }
+
+    fn spawn_udp_discovery(self: &Arc<Self>, tcp_port: u16) {
+        let discovery_port = self.workspace.config.discovery_port;
+        let config = self.workspace.config.clone();
+
+        let eng_rx = Arc::clone(self);
+        let handle = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let Ok(sock) = bind_discovery_rx_socket(discovery_port) else {
+                tracing::warn!(
+                    "Could not bind UDP discovery port {}; auto-discovery disabled, manual peers still work",
+                    discovery_port
+                );
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            loop {
+                match sock.recv_from(&mut buf) {
+                    Ok((len, src_addr)) => {
+                        let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..len]) else {
+                            continue;
+                        };
+                        if beacon.node_id == config.node_id || beacon.cluster_id != config.cluster_id
+                        {
+                            continue;
+                        }
+                        let now = Utc::now().timestamp_millis();
+                        if !verify_beacon(
+                            &config.secret,
+                            &beacon.cluster_id,
+                            &beacon.node_id,
+                            beacon.p2p_port,
+                            beacon.timestamp_ms,
+                            &beacon.hmac,
+                            now,
+                        ) {
+                            continue;
+                        }
+                        let peer_addr = format!("{}:{}", src_addr.ip(), beacon.p2p_port);
+                        let eng = Arc::clone(&eng_rx);
+                        handle.spawn(async move {
+                            let peer_ver = if beacon.app_version.is_empty() {
+                                "0.0.0".to_string()
+                            } else {
+                                beacon.app_version
+                            };
+                            let peer_plat = if beacon.platform.is_empty() {
+                                beacon.os_name.clone()
+                            } else {
+                                beacon.platform
+                            };
+                            let is_new = eng
+                                .upsert_discovered_peer(
+                                    beacon.node_id,
+                                    beacon.node_name,
+                                    beacon.os_name,
+                                    peer_plat,
+                                    peer_ver.clone(),
+                                    peer_addr.clone(),
+                                    beacon.p2p_port,
+                                    beacon.http_port,
+                                    "udp",
+                                )
+                                .await;
+                            let needs_update =
+                                is_higher_version(&peer_ver, &eng.workspace.config.app_version);
+                            if is_new || needs_update {
+                                let _ = eng.sync_with_addr(&peer_addr, "udp").await;
+                            }
+                        });
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
+        });
+
+        let config_tx = self.workspace.config.clone();
+        tokio::spawn(async move {
+            let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+                return;
+            };
+            let _ = sock.set_broadcast(true);
+            let bcast_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), discovery_port);
+            let mcast_target = SocketAddr::new(IpAddr::V4(MULTICAST_ADDR), discovery_port);
+
+            loop {
+                let ts = Utc::now().timestamp_millis();
+                let hmac = sign_beacon(
+                    &config_tx.secret,
+                    &config_tx.cluster_id,
+                    &config_tx.node_id,
+                    tcp_port,
+                    ts,
+                );
+                let beacon = DiscoveryBeacon {
+                    cluster_id: config_tx.cluster_id.clone(),
+                    node_id: config_tx.node_id.clone(),
+                    node_name: config_tx.node_name.clone(),
+                    os_name: config_tx.os_name.clone(),
+                    platform: config_tx.platform.clone(),
+                    app_version: config_tx.app_version.clone(),
+                    p2p_port: tcp_port,
+                    http_port: config_tx.http_port,
+                    timestamp_ms: ts,
+                    hmac,
+                };
+                if let Ok(payload) = serde_json::to_vec(&beacon) {
+                    let _ = sock.send_to(&payload, bcast_target);
+                    let _ = sock.send_to(&payload, mcast_target);
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_discovered_peer(
+        &self,
+        node_id: String,
+        node_name: String,
+        os_name: String,
+        platform: String,
+        app_version: String,
+        addr: String,
+        p2p_port: u16,
+        http_port: u16,
+        via: &str,
+    ) -> bool {
+        let now = Utc::now().timestamp_millis();
+        let mut map = self.peers_by_id.write().await;
+        let is_new = !map.contains_key(&node_id);
+        let entry = map.entry(node_id.clone()).or_insert_with(|| PeerInfo {
+            node_id: node_id.clone(),
+            node_name: node_name.clone(),
+            os_name: os_name.clone(),
+            platform: platform.clone(),
+            app_version: app_version.clone(),
+            addr: addr.clone(),
+            p2p_port,
+            http_port,
+            status: "online".to_string(),
+            discovered_via: via.to_string(),
+            last_seen_ms: now,
+            last_sync_ms: None,
+            last_error: None,
+        });
+        entry.node_name = node_name;
+        entry.os_name = os_name;
+        entry.platform = platform;
+        entry.app_version = app_version;
+        if via != "inbound" {
+            entry.addr = addr;
+            entry.p2p_port = p2p_port;
+        }
+        entry.http_port = http_port;
+        entry.status = "online".to_string();
+        entry.last_seen_ms = now;
+        entry.last_error = None;
+        drop(map);
+        if is_new {
+            let _ = self.workspace.events_tx.send(WorkspaceEvent::PeersUpdated);
+        }
+        is_new
+    }
+
+    pub async fn sync_all_peers(self: &Arc<Self>) -> usize {
+        let mut addrs: HashSet<String> = self.manual_addrs.read().await.clone();
+        {
+            let map = self.peers_by_id.read().await;
+            for p in map.values() {
+                if !p.addr.is_empty() && p.p2p_port > 0 {
+                    addrs.insert(p.addr.clone());
+                }
+            }
+        }
+
+        let mut total_new = 0usize;
+        for addr in addrs {
+            match self.sync_with_addr(&addr, "auto").await {
+                Ok(n) => total_new += n,
+                Err(e) => {
+                    tracing::debug!("Sync with {} failed: {}", addr, e);
+                }
+            }
+        }
+        total_new
+    }
+
+    pub async fn sync_with_addr(self: &Arc<Self>, addr: &str, via: &str) -> Result<usize> {
+        {
+            let mut locks = self.sync_locks.lock().await;
+            if !locks.insert(addr.to_string()) {
+                return Ok(0);
+            }
+        }
+        let res = self.sync_with_addr_inner(addr, via).await;
+        {
+            let mut locks = self.sync_locks.lock().await;
+            locks.remove(addr);
+        }
+        res
+    }
+
+    async fn sync_with_addr_inner(&self, addr: &str, via: &str) -> Result<usize> {
+        let mut stream =
+            tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
+        let my_p2p_port = self.p2p_port().await;
+        let cfg = &self.workspace.config;
+
+        let mut client_nonce = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut client_nonce);
+        let init = HandshakeInit {
+            cluster_id: cfg.cluster_id.clone(),
+            node_id: cfg.node_id.clone(),
+            node_name: cfg.node_name.clone(),
+            os_name: cfg.os_name.clone(),
+            platform: cfg.platform.clone(),
+            app_version: cfg.app_version.clone(),
+            p2p_port: my_p2p_port,
+            http_port: cfg.http_port,
+            nonce: client_nonce,
+            hmac: sign_handshake(&cfg.secret, "client", &client_nonce, &cfg.node_id),
+        };
+        write_plain_json(&mut stream, &init).await?;
+
+        let ack: HandshakeAck = read_plain_json(&mut stream).await?;
+        if ack.cluster_id != cfg.cluster_id {
+            return Err(anyhow!("cluster mismatch"));
+        }
+        if ack.node_id == cfg.node_id {
+            return Err(anyhow!("connected to self"));
+        }
+        if !verify_handshake(&cfg.secret, "server", &ack.nonce, &ack.node_id, &ack.hmac) {
+            return Err(anyhow!("peer failed authentication"));
+        }
+
+        let mut cipher = SessionCipher::new(&cfg.secret, &client_nonce, &ack.nonce, true)?;
+        let peer_ver = if ack.app_version.is_empty() {
+            "0.0.0".to_string()
+        } else {
+            ack.app_version.clone()
+        };
+        let peer_plat = if ack.platform.is_empty() {
+            ack.os_name.clone()
+        } else {
+            ack.platform.clone()
+        };
+
+        self.upsert_discovered_peer(
+            ack.node_id.clone(),
+            ack.node_name.clone(),
+            ack.os_name.clone(),
+            peer_plat,
+            peer_ver.clone(),
+            addr.to_string(),
+            ack.p2p_port,
+            ack.http_port,
+            via,
+        )
+        .await;
+
+        // 1. Exchange inventory
+        send_wire(&mut stream, &mut cipher, &WireMsg::GetInventory).await?;
+        let remote_ids = match recv_wire(&mut stream, &mut cipher).await? {
+            WireMsg::Inventory { node_ids } => node_ids,
+            other => return Err(anyhow!("unexpected inventory response: {:?}", other)),
+        };
+
+        let local_ids: HashSet<String> = {
+            let dag = self.workspace.dag.read().await;
+            dag.all_node_ids().into_iter().collect()
+        };
+        let remote_set: HashSet<String> = remote_ids.iter().cloned().collect();
+
+        // 2. Pull missing nodes + blobs from remote
+        let missing_locally: Vec<String> = remote_ids
+            .into_iter()
+            .filter(|id| !local_ids.contains(id))
+            .collect();
+
+        let mut pulled_nodes = Vec::new();
+        for chunk in missing_locally.chunks(100) {
+            send_wire(
+                &mut stream,
+                &mut cipher,
+                &WireMsg::GetNodes {
+                    ids: chunk.to_vec(),
+                },
+            )
+            .await?;
+            match recv_wire(&mut stream, &mut cipher).await? {
+                WireMsg::Nodes { nodes } => pulled_nodes.extend(nodes),
+                other => return Err(anyhow!("unexpected nodes response: {:?}", other)),
+            }
+        }
+
+        let mut needed_blobs: HashSet<String> = HashSet::new();
+        {
+            let dag = self.workspace.dag.read().await;
+            for n in &pulled_nodes {
+                if let Some(ref h) = n.blob_hash {
+                    if !dag.has_blob(h) {
+                        needed_blobs.insert(h.clone());
+                    }
+                }
+            }
+        }
+
+        for hash in needed_blobs {
+            self.pull_blob(&mut stream, &mut cipher, &hash).await?;
+        }
+
+        let new_pulled = if !pulled_nodes.is_empty() {
+            self.workspace
+                .ingest_remote_nodes_batch(pulled_nodes)
+                .await?
+        } else {
+            0
+        };
+
+        // 3. Push nodes missing on remote
+        let missing_remotely: Vec<String> = local_ids
+            .into_iter()
+            .filter(|id| !remote_set.contains(id))
+            .collect();
+
+        if !missing_remotely.is_empty() {
+            let nodes_to_push: Vec<ChangeNode> = {
+                let dag = self.workspace.dag.read().await;
+                missing_remotely
+                    .iter()
+                    .filter_map(|id| dag.get_node(id).cloned())
+                    .collect()
+            };
+            let blob_hashes: Vec<String> = nodes_to_push
+                .iter()
+                .filter_map(|n| n.blob_hash.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+
+            if !blob_hashes.is_empty() {
+                send_wire(
+                    &mut stream,
+                    &mut cipher,
+                    &WireMsg::CheckMissingBlobs {
+                        hashes: blob_hashes,
+                    },
+                )
+                .await?;
+                let remote_missing_blobs = match recv_wire(&mut stream, &mut cipher).await? {
+                    WireMsg::MissingBlobs { hashes } => hashes,
+                    other => return Err(anyhow!("unexpected MissingBlobs: {:?}", other)),
+                };
+                for hash in remote_missing_blobs {
+                    self.push_blob(&mut stream, &mut cipher, &hash).await?;
+                }
+            }
+
+            for chunk in nodes_to_push.chunks(100) {
+                send_wire(
+                    &mut stream,
+                    &mut cipher,
+                    &WireMsg::PutNodes {
+                        nodes: chunk.to_vec(),
+                    },
+                )
+                .await?;
+                match recv_wire(&mut stream, &mut cipher).await? {
+                    WireMsg::Ack { ok: true, .. } => {}
+                    other => return Err(anyhow!("unexpected PutNodes ack: {:?}", other)),
+                }
+            }
+        }
+
+        // 4. Version check & automatic self-update if peer (or peer's artifact store) has a higher version
+        self.maybe_pull_and_apply_update(&mut stream, &mut cipher, &ack.node_name, &peer_ver)
+            .await;
+
+        send_wire(&mut stream, &mut cipher, &WireMsg::Done).await?;
+
+        {
+            let mut map = self.peers_by_id.write().await;
+            if let Some(p) = map.get_mut(&ack.node_id) {
+                p.last_sync_ms = Some(Utc::now().timestamp_millis());
+                p.status = "online".to_string();
+                p.last_error = None;
+            }
+        }
+        if new_pulled > 0 {
+            let _ = self.workspace.events_tx.send(WorkspaceEvent::SyncCompleted {
+                peer_name: ack.node_name,
+                new_nodes: new_pulled,
+            });
+        }
+        let _ = self.workspace.events_tx.send(WorkspaceEvent::PeersUpdated);
+
+        Ok(new_pulled)
+    }
+
+    async fn maybe_pull_and_apply_update(
+        &self,
+        stream: &mut TcpStream,
+        cipher: &mut SessionCipher,
+        peer_name: &str,
+        peer_version: &str,
+    ) {
+        let cfg = &self.workspace.config;
+        if !is_higher_version(peer_version, &cfg.app_version) {
+            return;
+        }
+        if !self.updater.try_begin_update(peer_name, peer_version).await {
+            return;
+        }
+        let _ = self.workspace.events_tx.send(WorkspaceEvent::UpdateStatusChanged {
+            state: "downloading".into(),
+            version: Some(peer_version.to_string()),
+        });
+
+        let res: Result<()> = async {
+            send_wire(
+                stream,
+                cipher,
+                &WireMsg::GetUpdateArtifact {
+                    platform: cfg.platform.clone(),
+                },
+            )
+            .await?;
+
+            let offer = match recv_wire(stream, cipher).await? {
+                WireMsg::UpdateArtifactOffer { info } => info,
+                other => return Err(anyhow!("unexpected update offer response: {:?}", other)),
+            };
+
+            let Some(art) = offer else {
+                self.updater
+                    .mark_waiting_platform(peer_name, peer_version)
+                    .await;
+                let _ = self.workspace.events_tx.send(WorkspaceEvent::UpdateStatusChanged {
+                    state: "waiting_platform_binary".into(),
+                    version: Some(peer_version.to_string()),
+                });
+                return Ok(());
+            };
+
+            if !is_higher_version(&art.version, &cfg.app_version) {
+                self.updater.mark_update_error("offered version is not newer".into()).await;
+                return Ok(());
+            }
+
+            send_wire(
+                stream,
+                cipher,
+                &WireMsg::GetUpdateBinary {
+                    version: art.version.clone(),
+                    platform: art.platform.clone(),
+                },
+            )
+            .await?;
+
+            let (total_size, found, expected_hash) = match recv_wire(stream, cipher).await? {
+                WireMsg::BlobHeader {
+                    hash,
+                    total_size,
+                    found,
+                } => (total_size, found, hash),
+                other => return Err(anyhow!("expected BlobHeader for update, got {:?}", other)),
+            };
+
+            if !found || expected_hash != art.sha256 {
+                return Err(anyhow!("update binary unavailable or hash mismatch"));
+            }
+
+            let staged_path = self.updater.new_staging_path(&art.version);
+            self.recv_file_stream(stream, cipher, &staged_path, &art.sha256, total_size)
+                .await?;
+
+            self.updater
+                .apply_staged_update_and_restart(&staged_path, &art.sha256, &art.version)
+                .await?;
+
+            let _ = self.workspace.events_tx.send(WorkspaceEvent::UpdateStatusChanged {
+                state: "restarting".into(),
+                version: Some(art.version),
+            });
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = res {
+            tracing::warn!("Auto-update from {} failed: {}", peer_name, e);
+            self.updater.mark_update_error(e.to_string()).await;
+            let _ = self.workspace.events_tx.send(WorkspaceEvent::UpdateStatusChanged {
+                state: "error".into(),
+                version: Some(peer_version.to_string()),
+            });
+        }
+    }
+
+    async fn handle_inbound(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        remote_addr: SocketAddr,
+    ) -> Result<()> {
+        let cfg = &self.workspace.config;
+        let my_p2p_port = self.p2p_port().await;
+
+        let init: HandshakeInit = read_plain_json(&mut stream).await?;
+        if init.cluster_id != cfg.cluster_id {
+            return Err(anyhow!("cluster mismatch from {}", remote_addr));
+        }
+        if init.node_id == cfg.node_id {
+            return Err(anyhow!("self connection"));
+        }
+        if !verify_handshake(&cfg.secret, "client", &init.nonce, &init.node_id, &init.hmac) {
+            return Err(anyhow!("invalid handshake hmac from {}", remote_addr));
+        }
+
+        let mut server_nonce = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut server_nonce);
+        let ack = HandshakeAck {
+            cluster_id: cfg.cluster_id.clone(),
+            node_id: cfg.node_id.clone(),
+            node_name: cfg.node_name.clone(),
+            os_name: cfg.os_name.clone(),
+            platform: cfg.platform.clone(),
+            app_version: cfg.app_version.clone(),
+            p2p_port: my_p2p_port,
+            http_port: cfg.http_port,
+            nonce: server_nonce,
+            hmac: sign_handshake(&cfg.secret, "server", &server_nonce, &cfg.node_id),
+        };
+        write_plain_json(&mut stream, &ack).await?;
+
+        let mut cipher = SessionCipher::new(&cfg.secret, &init.nonce, &server_nonce, false)?;
+
+        let peer_addr = format!("{}:{}", remote_addr.ip(), init.p2p_port);
+        let peer_ver = if init.app_version.is_empty() {
+            "0.0.0".to_string()
+        } else {
+            init.app_version.clone()
+        };
+        let peer_plat = if init.platform.is_empty() {
+            init.os_name.clone()
+        } else {
+            init.platform.clone()
+        };
+
+        self.upsert_discovered_peer(
+            init.node_id.clone(),
+            init.node_name.clone(),
+            init.os_name.clone(),
+            peer_plat,
+            peer_ver.clone(),
+            peer_addr.clone(),
+            init.p2p_port,
+            init.http_port,
+            "inbound",
+        )
+        .await;
+
+        let mut total_pushed_in = 0usize;
+
+        loop {
+            let msg = recv_wire(&mut stream, &mut cipher).await?;
+            match msg {
+                WireMsg::GetInventory => {
+                    let node_ids = self.workspace.dag.read().await.all_node_ids();
+                    send_wire(&mut stream, &mut cipher, &WireMsg::Inventory { node_ids }).await?;
+                }
+                WireMsg::GetNodes { ids } => {
+                    let dag = self.workspace.dag.read().await;
+                    let nodes: Vec<ChangeNode> =
+                        ids.iter().filter_map(|id| dag.get_node(id).cloned()).collect();
+                    send_wire(&mut stream, &mut cipher, &WireMsg::Nodes { nodes }).await?;
+                }
+                WireMsg::GetBlob { hash } => {
+                    self.send_blob_response(&mut stream, &mut cipher, &hash).await?;
+                }
+                WireMsg::CheckMissingBlobs { hashes } => {
+                    let dag = self.workspace.dag.read().await;
+                    let missing: Vec<String> = hashes
+                        .into_iter()
+                        .filter(|h| !dag.has_blob(h))
+                        .collect();
+                    send_wire(&mut stream, &mut cipher, &WireMsg::MissingBlobs { hashes: missing })
+                        .await?;
+                }
+                WireMsg::PutBlobHeader { hash, total_size } => {
+                    self.recv_blob_stream(&mut stream, &mut cipher, &hash, total_size)
+                        .await?;
+                    send_wire(
+                        &mut stream,
+                        &mut cipher,
+                        &WireMsg::Ack {
+                            ok: true,
+                            message: None,
+                        },
+                    )
+                    .await?;
+                }
+                WireMsg::PutNodes { nodes } => {
+                    let n = self.workspace.ingest_remote_nodes_batch(nodes).await?;
+                    total_pushed_in += n;
+                    send_wire(
+                        &mut stream,
+                        &mut cipher,
+                        &WireMsg::Ack {
+                            ok: true,
+                            message: None,
+                        },
+                    )
+                    .await?;
+                }
+                WireMsg::GetUpdateArtifact { platform } => {
+                    let info = self.updater.best_artifact_for_platform(&platform).await;
+                    send_wire(
+                        &mut stream,
+                        &mut cipher,
+                        &WireMsg::UpdateArtifactOffer { info },
+                    )
+                    .await?;
+                }
+                WireMsg::GetUpdateBinary { version, platform } => {
+                    self.send_update_binary_response(&mut stream, &mut cipher, &version, &platform)
+                        .await?;
+                }
+                WireMsg::Done => break,
+                other => {
+                    return Err(anyhow!("unexpected wire message on server: {:?}", other));
+                }
+            }
+        }
+
+        {
+            let mut map = self.peers_by_id.write().await;
+            if let Some(p) = map.get_mut(&init.node_id) {
+                p.last_sync_ms = Some(Utc::now().timestamp_millis());
+                p.status = "online".to_string();
+            }
+        }
+        if total_pushed_in > 0 {
+            let _ = self.workspace.events_tx.send(WorkspaceEvent::SyncCompleted {
+                peer_name: init.node_name.clone(),
+                new_nodes: total_pushed_in,
+            });
+        }
+        let _ = self.workspace.events_tx.send(WorkspaceEvent::PeersUpdated);
+
+        // If the inbound peer advertised a higher version, automatically connect back to pull the update!
+        if init.p2p_port > 0 && is_higher_version(&peer_ver, &cfg.app_version) {
+            let eng = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = eng.sync_with_addr(&peer_addr, "update-pull").await;
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn send_update_binary_response(
+        &self,
+        stream: &mut TcpStream,
+        cipher: &mut SessionCipher,
+        version: &str,
+        platform: &str,
+    ) -> Result<()> {
+        let Some(art) = self.updater.get_artifact(version, platform).await else {
+            send_wire(
+                stream,
+                cipher,
+                &WireMsg::BlobHeader {
+                    hash: String::new(),
+                    total_size: 0,
+                    found: false,
+                },
+            )
+            .await?;
+            return Ok(());
+        };
+        if !art.path.is_file() {
+            send_wire(
+                stream,
+                cipher,
+                &WireMsg::BlobHeader {
+                    hash: art.info.sha256,
+                    total_size: 0,
+                    found: false,
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+        let total_size = fs::metadata(&art.path)?.len();
+        send_wire(
+            stream,
+            cipher,
+            &WireMsg::BlobHeader {
+                hash: art.info.sha256,
+                total_size,
+                found: true,
+            },
+        )
+        .await?;
+        self.stream_blob_chunks(stream, cipher, &art.path, total_size)
+            .await
+    }
+
+    async fn pull_blob(
+        &self,
+        stream: &mut TcpStream,
+        cipher: &mut SessionCipher,
+        hash: &str,
+    ) -> Result<()> {
+        if !is_valid_sha256_hex(hash) {
+            return Err(anyhow!("invalid requested blob hash"));
+        }
+        send_wire(
+            stream,
+            cipher,
+            &WireMsg::GetBlob {
+                hash: hash.to_string(),
+            },
+        )
+        .await?;
+        let (total_size, found) = match recv_wire(stream, cipher).await? {
+            WireMsg::BlobHeader {
+                hash: resp_hash,
+                total_size,
+                found,
+            } => {
+                if resp_hash != hash {
+                    return Err(anyhow!("blob hash header mismatch"));
+                }
+                (total_size, found)
+            }
+            other => return Err(anyhow!("expected BlobHeader, got {:?}", other)),
+        };
+        if !found {
+            return Err(anyhow!("peer does not have blob {}", hash));
+        }
+        self.recv_blob_stream(stream, cipher, hash, total_size).await
+    }
+
+    async fn push_blob(
+        &self,
+        stream: &mut TcpStream,
+        cipher: &mut SessionCipher,
+        hash: &str,
+    ) -> Result<()> {
+        let blob_path = {
+            let dag = self.workspace.dag.read().await;
+            if !dag.has_blob(hash) {
+                return Err(anyhow!("local blob {} missing", hash));
+            }
+            dag.blob_path(hash)
+        };
+        let total_size = fs::metadata(&blob_path)?.len();
+        send_wire(
+            stream,
+            cipher,
+            &WireMsg::PutBlobHeader {
+                hash: hash.to_string(),
+                total_size,
+            },
+        )
+        .await?;
+        self.stream_blob_chunks(stream, cipher, &blob_path, total_size)
+            .await?;
+        match recv_wire(stream, cipher).await? {
+            WireMsg::Ack { ok: true, .. } => Ok(()),
+            other => Err(anyhow!("expected Ack after PutBlob, got {:?}", other)),
+        }
+    }
+
+    async fn send_blob_response(
+        &self,
+        stream: &mut TcpStream,
+        cipher: &mut SessionCipher,
+        hash: &str,
+    ) -> Result<()> {
+        let blob_path = {
+            let dag = self.workspace.dag.read().await;
+            if !dag.has_blob(hash) {
+                None
+            } else {
+                Some(dag.blob_path(hash))
+            }
+        };
+
+        let Some(path) = blob_path else {
+            send_wire(
+                stream,
+                cipher,
+                &WireMsg::BlobHeader {
+                    hash: hash.to_string(),
+                    total_size: 0,
+                    found: false,
+                },
+            )
+            .await?;
+            return Ok(());
+        };
+
+        let total_size = fs::metadata(&path)?.len();
+        send_wire(
+            stream,
+            cipher,
+            &WireMsg::BlobHeader {
+                hash: hash.to_string(),
+                total_size,
+                found: true,
+            },
+        )
+        .await?;
+        self.stream_blob_chunks(stream, cipher, &path, total_size)
+            .await
+    }
+
+    async fn stream_blob_chunks(
+        &self,
+        stream: &mut TcpStream,
+        cipher: &mut SessionCipher,
+        path: &Path,
+        total_size: u64,
+    ) -> Result<()> {
+        let mut f = File::open(path)?;
+        let mut sent = 0u64;
+        let mut buf = vec![0u8; BLOB_CHUNK_SIZE];
+        while sent < total_size {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            sent += n as u64;
+            send_wire(
+                stream,
+                cipher,
+                &WireMsg::BlobChunk {
+                    data: buf[..n].to_vec(),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn recv_blob_stream(
+        &self,
+        stream: &mut TcpStream,
+        cipher: &mut SessionCipher,
+        expected_hash: &str,
+        total_size: u64,
+    ) -> Result<()> {
+        if !is_valid_sha256_hex(expected_hash) {
+            return Err(anyhow!("invalid blob hash"));
+        }
+        let (blobs_dir, target) = {
+            let dag = self.workspace.dag.read().await;
+            (dag.meta_dir().join("blobs"), dag.blob_path(expected_hash))
+        };
+        let tmp = blobs_dir.join(format!("sync-{}.tmp", Uuid::new_v4()));
+        self.recv_file_stream(stream, cipher, &tmp, expected_hash, total_size)
+            .await?;
+
+        if target.exists() {
+            let _ = fs::remove_file(&tmp);
+        } else if let Err(e) = fs::rename(&tmp, &target) {
+            if target.exists() {
+                let _ = fs::remove_file(&tmp);
+            } else {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn recv_file_stream(
+        &self,
+        stream: &mut TcpStream,
+        cipher: &mut SessionCipher,
+        dest_path: &Path,
+        expected_hash: &str,
+        total_size: u64,
+    ) -> Result<()> {
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = File::create(dest_path)?;
+        let mut hasher = Sha256::new();
+        let mut received = 0u64;
+
+        while received < total_size {
+            match recv_wire(stream, cipher).await? {
+                WireMsg::BlobChunk { data } => {
+                    hasher.update(&data);
+                    out.write_all(&data)?;
+                    received += data.len() as u64;
+                }
+                other => {
+                    let _ = fs::remove_file(dest_path);
+                    return Err(anyhow!("expected BlobChunk, got {:?}", other));
+                }
+            }
+        }
+        out.sync_all()?;
+        drop(out);
+
+        let actual_hash = hex::encode(hasher.finalize());
+        if actual_hash != expected_hash {
+            let _ = fs::remove_file(dest_path);
+            return Err(anyhow!(
+                "stream sha256 mismatch: expected {}, got {}",
+                expected_hash,
+                actual_hash
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub async fn bind_tcp_listener_with_retry(addr: &str, wait_bind: bool) -> Result<TcpListener> {
+    let attempts = if wait_bind { 35 } else { 1 };
+    let mut last_err = None;
+    for i in 0..attempts {
+        match TcpListener::bind(addr).await {
+            Ok(l) => return Ok(l),
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::AddrInUse && i + 1 < attempts {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    last_err = Some(e);
+                    continue;
+                }
+                return Err(e.into());
+            }
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("failed binding {}", addr)))
+}
+
+fn bind_discovery_rx_socket(port: u16) -> Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(unix)]
+    {
+        let _ = sock.set_reuse_port(true);
+    }
+    sock.set_broadcast(true)?;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    sock.bind(&addr.into())?;
+    let std_sock: UdpSocket = sock.into();
+    let _ = std_sock.join_multicast_v4(&MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED);
+    Ok(std_sock)
+}
+
+async fn write_plain_json<T: Serialize>(stream: &mut TcpStream, val: &T) -> Result<()> {
+    let bytes = serde_json::to_vec(val)?;
+    if bytes.len() > MAX_HANDSHAKE_FRAME {
+        return Err(anyhow!("handshake frame too large"));
+    }
+    let len = (bytes.len() as u32).to_be_bytes();
+    stream.write_all(&len).await?;
+    stream.write_all(&bytes).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_plain_json<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Result<T> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_HANDSHAKE_FRAME {
+        return Err(anyhow!("invalid handshake frame size: {}", len));
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+async fn send_wire(
+    stream: &mut TcpStream,
+    cipher: &mut SessionCipher,
+    msg: &WireMsg,
+) -> Result<()> {
+    let plain = serde_json::to_vec(msg)?;
+    let enc = cipher.encrypt(&plain)?;
+    if enc.len() > MAX_WIRE_FRAME {
+        return Err(anyhow!("encrypted frame too large: {}", enc.len()));
+    }
+    let len = (enc.len() as u32).to_be_bytes();
+    stream.write_all(&len).await?;
+    stream.write_all(&enc).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn recv_wire(stream: &mut TcpStream, cipher: &mut SessionCipher) -> Result<WireMsg> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_WIRE_FRAME {
+        return Err(anyhow!("invalid wire frame size: {}", len));
+    }
+    let mut enc = vec![0u8; len];
+    stream.read_exact(&mut enc).await?;
+    let plain = cipher.decrypt(&enc)?;
+    Ok(serde_json::from_slice(&plain)?)
+}
