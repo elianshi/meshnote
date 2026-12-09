@@ -137,18 +137,7 @@ impl GithubReleaseService {
             "https://api.github.com/repos/{}/releases?per_page=15",
             self.repo
         );
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()?;
-        let resp = client
-            .get(&url)
-            .header(
-                reqwest::header::USER_AGENT,
-                format!("meshnote/{}", self.app_version),
-            )
-            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-            .send()
-            .await?;
+        let resp = github_get_with_fallback(&url, &self.app_version, true).await?;
 
         if !resp.status().is_success() {
             return Err(anyhow!("GitHub API HTTP {}", resp.status()));
@@ -235,17 +224,7 @@ impl GithubReleaseService {
             ));
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .build()?;
-        let resp = client
-            .get(download_url)
-            .header(
-                reqwest::header::USER_AGENT,
-                format!("meshnote/{}", self.app_version),
-            )
-            .send()
-            .await?;
+        let resp = github_get_with_fallback(download_url, &self.app_version, false).await?;
 
         if !resp.status().is_success() {
             return Err(anyhow!("GitHub asset download failed: HTTP {}", resp.status()));
@@ -256,6 +235,38 @@ impl GithubReleaseService {
             .register_uploaded_artifact(version, platform, &bytes)
             .await
     }
+}
+
+async fn github_get_with_fallback(
+    url: &str,
+    app_version: &str,
+    is_api: bool,
+) -> Result<reqwest::Response> {
+    let timeout = if is_api { 12 } else { 120 };
+    let mut last_err = None;
+    for use_no_proxy in [false, true, true] {
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(timeout));
+        if use_no_proxy {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build()?;
+        let mut req = client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, format!("meshnote/{}", app_version));
+        if is_api {
+            req = req.header(reqwest::header::ACCEPT, "application/vnd.github+json");
+        }
+        match req.send().await {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("GitHub request failed")))
 }
 
 pub fn infer_platform_from_asset_name(name: &str) -> Option<String> {

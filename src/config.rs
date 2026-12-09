@@ -131,22 +131,34 @@ pub fn default_data_dir() -> PathBuf {
 
 pub fn detect_lan_ipv4s() -> Vec<String> {
     let mut ips = Vec::new();
-    for probe in ["192.168.1.1:80", "10.0.0.1:80", "172.16.0.1:80", "8.8.8.8:80"] {
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if sock.connect(probe).is_ok() {
-                if let Ok(addr) = sock.local_addr() {
-                    if let std::net::IpAddr::V4(v4) = addr.ip() {
-                        if !v4.is_loopback() && !v4.is_unspecified() {
-                            let s = v4.to_string();
-                            if !ips.contains(&s) {
-                                ips.push(s);
-                            }
-                        }
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        for (name, ip) in ifaces {
+            if let std::net::IpAddr::V4(v4) = ip {
+                let octets = v4.octets();
+                let is_tun_bench = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+                let is_veth = name.to_ascii_lowercase().contains("vethernet")
+                    || name.to_ascii_lowercase().contains("wsl");
+                if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() && !is_tun_bench && !is_veth {
+                    let s = v4.to_string();
+                    if !ips.contains(&s) {
+                        ips.push(s);
                     }
                 }
             }
         }
     }
+    // Prioritize RFC1918 private LAN IPv4s (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
+    ips.sort_by_key(|ip| {
+        if ip.starts_with("192.168.") {
+            0
+        } else if ip.starts_with("10.") {
+            1
+        } else if ip.starts_with("172.") {
+            2
+        } else {
+            3
+        }
+    });
     ips
 }
 
