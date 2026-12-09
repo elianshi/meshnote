@@ -205,20 +205,25 @@ async fn download_platform_binary(
         }
     };
 
-    // If not locally cached yet, auto-fetch & cache from GitHub Releases so offline LAN peers can install directly!
-    if artifact.is_none() {
+    // If not locally cached yet (or GitHub has a newer version), auto-fetch & cache from GitHub Releases!
+    if q.version.is_none() {
         if let Some((gh_ver, gh_asset)) = state.github.find_best_asset_for_platform(&q.platform).await
         {
-            if state
-                .github
-                .cache_asset_to_updater(
-                    &state.updater,
-                    &gh_ver,
-                    &q.platform,
-                    &gh_asset.download_url,
-                )
-                .await
-                .is_ok()
+            let should_fetch = match &artifact {
+                None => true,
+                Some(local) => crate::updater::is_higher_version(&gh_ver, &local.info.version),
+            };
+            if should_fetch
+                && state
+                    .github
+                    .cache_asset_to_updater(
+                        &state.updater,
+                        &gh_ver,
+                        &q.platform,
+                        &gh_asset.download_url,
+                    )
+                    .await
+                    .is_ok()
             {
                 artifact = state.updater.get_artifact(&gh_ver, &q.platform).await;
             }
