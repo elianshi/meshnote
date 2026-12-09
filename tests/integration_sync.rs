@@ -622,6 +622,13 @@ async fn test_lan_auto_update_when_peer_has_higher_version() {
     assert!(sh.contains("--secret 'room-upd'"));
     assert!(sh.contains("api/install/download?platform=$PLATFORM"));
 
+    let sh_dl = client
+        .get(format!("{}/install.sh?download=1", base_high))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sh_dl.status(), 200);
+
     let ps1 = client
         .get(format!("{}/install.ps1", base_high))
         .header("Host", "192.168.1.50:8765")

@@ -132,14 +132,21 @@ async fn get_info(State(state): State<AppState>) -> Json<InfoResponse> {
 #[derive(Deserialize)]
 struct GithubReleasesQuery {
     #[serde(default)]
-    refresh: bool,
+    refresh: Option<String>,
+}
+
+fn is_truthy_param(val: &Option<String>) -> bool {
+    matches!(
+        val.as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
 }
 
 async fn get_github_releases(
     State(state): State<AppState>,
     Query(q): Query<GithubReleasesQuery>,
 ) -> impl IntoResponse {
-    Json(state.github.get_releases(q.refresh).await)
+    Json(state.github.get_releases(is_truthy_param(&q.refresh)).await)
 }
 
 #[derive(Deserialize)]
@@ -240,7 +247,7 @@ async fn download_platform_binary(
 #[derive(Deserialize)]
 struct ScriptQuery {
     #[serde(default)]
-    download: bool,
+    download: Option<String>,
 }
 
 fn resolve_reachable_host_and_base(headers: &HeaderMap, state: &AppState) -> (String, String) {
@@ -344,7 +351,7 @@ if command -v xdg-open >/dev/null 2>&1; then xdg-open "http://127.0.0.1:8765" >/
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/x-shellscript; charset=utf-8"),
     );
-    if q.download {
+    if is_truthy_param(&q.download) {
         resp.headers_mut().insert(
             header::CONTENT_DISPOSITION,
             HeaderValue::from_static("attachment; filename=\"meshnote-join.sh\""),
@@ -393,7 +400,7 @@ Start-Process "http://127.0.0.1:8765"
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    if q.download {
+    if is_truthy_param(&q.download) {
         resp.headers_mut().insert(
             header::CONTENT_DISPOSITION,
             HeaderValue::from_static("attachment; filename=\"meshnote-join.ps1\""),

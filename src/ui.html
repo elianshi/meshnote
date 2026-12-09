@@ -1331,17 +1331,19 @@ function renderInstallView() {
       highlight: visitorOs === 'macos',
       body: `
         <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="font-size:12px;color:#fcd34d;background:var(--amber-soft);border:1px solid rgba(245,158,11,0.35);padding:8px 10px;border-radius:8px">
+            ⚠️ 浏览器直接下载无后缀二进制会在「访达」缺少执行权限，双击会误用「文本编辑」打开并提示“文本编码 Unicode 不适用”。请复制下方命令到 Mac「<strong>终端 (Terminal)</strong>」直接运行：
+          </div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <code class="mono" style="flex:1;background:#0a0f1a;border:1px solid var(--border);padding:8px;border-radius:6px;overflow-x:auto">${esc(shCmd)}</code>
+            <button class="primary sm" data-copy="${esc(shCmd)}" onclick="copyFromBtn(this)">📋 复制命令</button>
+          </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <a href="/install.sh?download=1" style="text-decoration:none"><button class="primary">⚡ 下载一键安装脚本 (meshnote-join.sh)</button></a>
+            <a href="/install.sh?download=true" style="text-decoration:none"><button class="sm">⬇️ 下载安装脚本 (在终端执行 bash ~/Downloads/meshnote-join.sh)</button></a>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             ${dlBtn('macos-aarch64', 'macOS Apple Silicon (M1-M4)')}
             ${dlBtn('macos-x86_64', 'macOS Intel (x64)')}
-          </div>
-          <div style="font-size:12px;color:var(--muted)">终端执行一行命令自动下载、授权、入群并立即同步数据：</div>
-          <div style="display:flex;gap:6px;align-items:center">
-            <code class="mono" style="flex:1;background:#0a0f1a;border:1px solid var(--border);padding:8px;border-radius:6px;overflow-x:auto">${esc(shCmd)}</code>
-            <button class="sm" data-copy="${esc(shCmd)}" onclick="copyFromBtn(this)">📋 复制</button>
           </div>
         </div>
       `
@@ -1352,17 +1354,17 @@ function renderInstallView() {
       highlight: visitorOs === 'linux',
       body: `
         <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="font-size:12px;color:var(--muted)">终端执行一行命令自动下载、启动守护进程并立即同步：</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <code class="mono" style="flex:1;background:#0a0f1a;border:1px solid var(--border);padding:8px;border-radius:6px;overflow-x:auto">${esc(shCmd)}</code>
+            <button class="primary sm" data-copy="${esc(shCmd)}" onclick="copyFromBtn(this)">📋 复制命令</button>
+          </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <a href="/install.sh?download=1" style="text-decoration:none"><button class="primary">⚡ 下载一键安装脚本 (meshnote-join.sh)</button></a>
+            <a href="/install.sh?download=true" style="text-decoration:none"><button class="sm">⬇️ 下载安装脚本 (meshnote-join.sh)</button></a>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             ${dlBtn('linux-x86_64', 'Linux x86_64')}
             ${dlBtn('linux-aarch64', 'Linux ARM64')}
-          </div>
-          <div style="font-size:12px;color:var(--muted)">终端执行一行命令自动下载、启动守护进程并立即同步：</div>
-          <div style="display:flex;gap:6px;align-items:center">
-            <code class="mono" style="flex:1;background:#0a0f1a;border:1px solid var(--border);padding:8px;border-radius:6px;overflow-x:auto">${esc(shCmd)}</code>
-            <button class="sm" data-copy="${esc(shCmd)}" onclick="copyFromBtn(this)">📋 复制</button>
           </div>
         </div>
       `
