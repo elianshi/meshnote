@@ -957,6 +957,65 @@ input[type="checkbox"] {
   color: var(--text-muted);
   font-size: 13px;
 }
+.md-toolbar {
+  padding: 6px 28px;
+  border-bottom: 1px solid var(--border);
+  background: #fafbfc;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.md-btn {
+  height: 26px;
+  min-width: 28px;
+  padding: 0 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.md-btn:hover {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+}
+.md-sep {
+  width: 1px;
+  height: 15px;
+  background: var(--border);
+  margin: 0 3px;
+}
+.preview-pane table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75em 0;
+  font-size: 13px;
+}
+.preview-pane th, .preview-pane td {
+  border: 1px solid var(--border);
+  padding: 6px 10px;
+  text-align: left;
+}
+.preview-pane th {
+  background: #f5f7fa;
+  font-weight: 600;
+}
+.preview-pane tr:nth-child(even) td {
+  background: #fbfcfd;
+}
+.preview-pane li.task-item input[type="checkbox"] {
+  margin-right: 6px;
+  vertical-align: middle;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
 
 /* Scrollable Standard Views */
 .scroll-view {
@@ -1643,6 +1702,10 @@ dialog.modal::backdrop {
                 <svg class="icon icon-sm search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
                 <input id="memo-search" type="search" placeholder="搜索标题 / 正文 / 标签" oninput="renderMemoList()" />
               </div>
+              <input id="memo-import-input" type="file" accept=".md,.markdown,text/markdown,text/plain" multiple hidden onchange="handleMemoImportFiles(this.files)" />
+              <button type="button" class="ghost sm" onclick="triggerMemoImport()" title="导入 Markdown (.md) 文件">
+                <span>导入 .md</span>
+              </button>
               <button type="button" class="primary sm" onclick="requestNewMemo()">
                 <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                 <span>新建</span>
@@ -1684,6 +1747,9 @@ dialog.modal::backdrop {
                 <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>
                 <span id="btn-memo-pin-text">置顶</span>
               </button>
+              <button type="button" id="btn-memo-export" class="ghost sm" style="display:none" onclick="exportCurrentMemoMd()" title="导出为 Markdown (.md) 文件">
+                <span>导出 .md</span>
+              </button>
               <button type="button" id="btn-memo-del" class="ghost sm" style="display:none;color:var(--red)" onclick="confirmDeleteCurrentMemo()" title="删除备忘录">
                 <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
                 <span>删除</span>
@@ -1700,6 +1766,25 @@ dialog.modal::backdrop {
               <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
               <input id="memo-tags" class="doc-tags-input" type="text" placeholder="添加标签，用逗号分隔（例如：工作, 会议）" oninput="markMemoDirty()" />
             </div>
+          </div>
+
+          <div class="md-toolbar" role="toolbar" aria-label="Markdown 格式工具栏">
+            <button type="button" class="md-btn" onclick="insertMdLine('# ')" title="一级标题">H1</button>
+            <button type="button" class="md-btn" onclick="insertMdLine('## ')" title="二级标题">H2</button>
+            <button type="button" class="md-btn" onclick="insertMdLine('### ')" title="三级标题">H3</button>
+            <span class="md-sep"></span>
+            <button type="button" class="md-btn" onclick="wrapMdSelection('**', '**')" title="加粗">B</button>
+            <button type="button" class="md-btn" onclick="wrapMdSelection('*', '*')" title="斜体"><em>I</em></button>
+            <button type="button" class="md-btn" onclick="wrapMdSelection('~~', '~~')" title="删除线"><s>S</s></button>
+            <button type="button" class="md-btn" onclick="wrapMdSelection('`', '`')" title="行内代码">`c`</button>
+            <span class="md-sep"></span>
+            <button type="button" class="md-btn" onclick="insertMdBlock('```text\n', '\n```')" title="代码块">代码块</button>
+            <button type="button" class="md-btn" onclick="insertMdLine('> ')" title="引用">引用</button>
+            <button type="button" class="md-btn" onclick="insertMdLine('- ')" title="无序列表">列表</button>
+            <button type="button" class="md-btn" onclick="insertMdLine('- [ ] ')" title="待办清单">待办</button>
+            <button type="button" class="md-btn" onclick="insertMdSnippet('\n| 列1 | 列2 |\n| --- | --- |\n| 内容 | 内容 |\n')" title="插入表格">表格</button>
+            <button type="button" class="md-btn" onclick="wrapMdSelection('[', '](https://example.com)')" title="插入链接">链接</button>
+            <button type="button" class="md-btn" onclick="insertMdSnippet('\n---\n')" title="分割线">分割线</button>
           </div>
 
           <div id="editor-body" class="editor-body" data-mode="split">
@@ -2548,6 +2633,7 @@ function selectMemo(id) {
   updatePinButton();
   document.getElementById('btn-memo-dag').style.display = 'inline-flex';
   document.getElementById('memo-node-cnt').textContent = m.node_count;
+  document.getElementById('btn-memo-export').style.display = m.deleted ? 'none' : 'inline-flex';
   document.getElementById('btn-memo-del').style.display = m.deleted ? 'none' : 'inline-flex';
   updateMemoSaveState(m);
   syncEditorBanner(m);
@@ -2568,6 +2654,7 @@ function newMemo() {
   document.getElementById('memo-content').value = '';
   updatePinButton();
   document.getElementById('btn-memo-dag').style.display = 'none';
+  document.getElementById('btn-memo-export').style.display = 'none';
   document.getElementById('btn-memo-del').style.display = 'none';
   document.getElementById('memo-conflict-banner').classList.remove('show');
   updateMemoSaveState();
@@ -2633,6 +2720,103 @@ function openCurrentMemoDag() {
   openDagModal('memo:' + state.selectedMemoId);
 }
 
+function triggerMemoImport() {
+  const input = document.getElementById('memo-import-input');
+  input.value = '';
+  input.click();
+}
+
+async function handleMemoImportFiles(fileList) {
+  if (!fileList || !fileList.length) return;
+  const fd = new FormData();
+  for (const f of fileList) {
+    fd.append('files', f, f.name);
+  }
+  try {
+    const res = await fetch('/api/memos/import', { method: 'POST', body: fd });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    await loadAll();
+    if (data.memos && data.memos.length > 0) {
+      selectMemo(data.memos[0].id);
+    }
+    showToast(`已导入 ${data.count || 0} 篇 Markdown 备忘录`);
+  } catch (e) {
+    showToast('导入 .md 失败：' + e.message);
+  }
+}
+
+function exportCurrentMemoMd() {
+  if (!state.selectedMemoId) return;
+  const a = document.createElement('a');
+  a.href = '/api/memos/' + encodeURIComponent(state.selectedMemoId) + '/export';
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function wrapMdSelection(before, after) {
+  const el = document.getElementById('memo-content');
+  const start = el.selectionStart || 0;
+  const end = el.selectionEnd || 0;
+  const val = el.value;
+  const sel = val.slice(start, end) || '文本';
+  el.value = val.slice(0, start) + before + sel + after + val.slice(end);
+  el.focus();
+  el.selectionStart = start + before.length;
+  el.selectionEnd = start + before.length + sel.length;
+  onMemoContentInput();
+}
+
+function insertMdLine(prefix) {
+  const el = document.getElementById('memo-content');
+  const start = el.selectionStart || 0;
+  const val = el.value;
+  const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+  el.value = val.slice(0, lineStart) + prefix + val.slice(lineStart);
+  el.focus();
+  const cursor = start + prefix.length;
+  el.selectionStart = el.selectionEnd = cursor;
+  onMemoContentInput();
+}
+
+function insertMdBlock(before, after) {
+  const el = document.getElementById('memo-content');
+  const start = el.selectionStart || 0;
+  const end = el.selectionEnd || 0;
+  const val = el.value;
+  const sel = val.slice(start, end) || '内容';
+  const needNl = start > 0 && val[start - 1] !== '\n' ? '\n' : '';
+  el.value = val.slice(0, start) + needNl + before + sel + after + val.slice(end);
+  el.focus();
+  el.selectionStart = start + needNl.length + before.length;
+  el.selectionEnd = el.selectionStart + sel.length;
+  onMemoContentInput();
+}
+
+function insertMdSnippet(snippet) {
+  const el = document.getElementById('memo-content');
+  const start = el.selectionStart || 0;
+  const end = el.selectionEnd || 0;
+  const val = el.value;
+  el.value = val.slice(0, start) + snippet + val.slice(end);
+  el.focus();
+  el.selectionStart = el.selectionEnd = start + snippet.length;
+  onMemoContentInput();
+}
+
+function toggleMemoTaskLine(lineIdx) {
+  const el = document.getElementById('memo-content');
+  const lines = el.value.split('\n');
+  if (lineIdx < 0 || lineIdx >= lines.length) return;
+  lines[lineIdx] = lines[lineIdx].replace(/^(\s*[-*]\s+\[)( |x|X)(\]\s+)/, (_, p1, chk, p3) => {
+    return p1 + (chk.toLowerCase() === 'x' ? ' ' : 'x') + p3;
+  });
+  el.value = lines.join('\n');
+  onMemoContentInput();
+}
+
 function renderMemoPreview() {
   const src = document.getElementById('memo-content').value;
   document.getElementById('memo-preview').innerHTML = renderMarkdown(src);
@@ -2648,18 +2832,56 @@ function renderInlineMarkdown(escapedLine) {
   return s;
 }
 
+function splitMdTableRow(row) {
+  return row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+}
+
 function renderMarkdown(md) {
   if (!md || !md.trim()) {
     return '<div class="preview-empty">Markdown 实时预览区</div>';
   }
+  let raw = md.replace(/\r\n/g, '\n');
+  let lineOffset = 0;
+  if (raw.startsWith('---\n')) {
+    const fmEnd = raw.indexOf('\n---', 4);
+    if (fmEnd !== -1) {
+      const afterFm = raw.slice(fmEnd + 4);
+      if (afterFm === '' || afterFm.startsWith('\n')) {
+        const strippedBody = afterFm.replace(/^\n+/, '');
+        lineOffset = raw.split('\n').length - strippedBody.split('\n').length;
+        raw = strippedBody;
+      }
+    }
+  }
   const codeBlocks = [];
-  let text = esc(md).replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, _lang, code) => {
+  const rawLines = raw.split('\n');
+  const processedLines = [];
+  let inFence = false;
+  let fenceBuf = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const ln = rawLines[i];
+    if (/^```/.test(ln.trim())) {
+      if (!inFence) {
+        inFence = true;
+        fenceBuf = [];
+      } else {
+        const idx = codeBlocks.length;
+        codeBlocks.push(`<pre><code>${esc(fenceBuf.join('\n'))}</code></pre>`);
+        processedLines.push({ lineIdx: i + lineOffset, text: `@@CODEBLOCK_${idx}@@` });
+        inFence = false;
+      }
+    } else if (inFence) {
+      fenceBuf.push(ln);
+    } else {
+      processedLines.push({ lineIdx: i + lineOffset, text: esc(ln) });
+    }
+  }
+  if (inFence) {
     const idx = codeBlocks.length;
-    codeBlocks.push(`<pre><code>${code.replace(/\n$/, '')}</code></pre>`);
-    return `\n@@CODEBLOCK_${idx}@@\n`;
-  });
+    codeBlocks.push(`<pre><code>${esc(fenceBuf.join('\n'))}</code></pre>`);
+    processedLines.push({ lineIdx: rawLines.length - 1 + lineOffset, text: `@@CODEBLOCK_${idx}@@` });
+  }
 
-  const lines = text.split('\n');
   const out = [];
   let inUl = false;
   let inOl = false;
@@ -2669,7 +2891,8 @@ function renderMarkdown(md) {
     if (inOl) { out.push('</ol>'); inOl = false; }
   };
 
-  for (const line of lines) {
+  for (let p = 0; p < processedLines.length; p++) {
+    const { lineIdx, text: line } = processedLines[p];
     const trimmed = line.trim();
     const cbMatch = trimmed.match(/^@@CODEBLOCK_(\d+)@@$/);
     if (cbMatch) {
@@ -2686,6 +2909,26 @@ function renderMarkdown(md) {
       out.push('<hr>');
       continue;
     }
+
+    if (trimmed.includes('|') && p + 1 < processedLines.length) {
+      const nextTrimmed = processedLines[p + 1].text.trim();
+      if (/^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(nextTrimmed)) {
+        closeLists();
+        const headers = splitMdTableRow(trimmed);
+        let tbl = '<table><thead><tr>' + headers.map(h => `<th>${renderInlineMarkdown(h)}</th>`).join('') + '</tr></thead><tbody>';
+        p += 2;
+        while (p < processedLines.length && processedLines[p].text.trim().includes('|') && processedLines[p].text.trim() !== '') {
+          const cells = splitMdTableRow(processedLines[p].text);
+          tbl += '<tr>' + headers.map((_, ci) => `<td>${renderInlineMarkdown(cells[ci] || '')}</td>`).join('') + '</tr>';
+          p++;
+        }
+        p -= 1;
+        tbl += '</tbody></table>';
+        out.push(tbl);
+        continue;
+      }
+    }
+
     const h3 = line.match(/^###\s+(.+)$/);
     if (h3) { closeLists(); out.push(`<h3>${renderInlineMarkdown(h3[1])}</h3>`); continue; }
     const h2 = line.match(/^##\s+(.+)$/);
@@ -2696,12 +2939,12 @@ function renderMarkdown(md) {
     const bq = line.match(/^&gt;\s?(.*)$/);
     if (bq) { closeLists(); out.push(`<blockquote>${renderInlineMarkdown(bq[1])}</blockquote>`); continue; }
 
-    const check = line.match(/^[-*]\s+\[( |x|X)\]\s+(.+)$/);
+    const check = line.match(/^\s*[-*]\s+\[( |x|X)\]\s+(.+)$/);
     if (check) {
       if (inOl) { out.push('</ol>'); inOl = false; }
       if (!inUl) { out.push('<ul style="list-style:none;padding-left:4px">'); inUl = true; }
       const checked = check[1].toLowerCase() === 'x';
-      out.push(`<li><input type="checkbox" disabled ${checked ? 'checked' : ''} style="margin-right:6px;vertical-align:middle">${renderInlineMarkdown(check[2])}</li>`);
+      out.push(`<li class="task-item"><input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleMemoTaskLine(${lineIdx})">${renderInlineMarkdown(check[2])}</li>`);
       continue;
     }
 

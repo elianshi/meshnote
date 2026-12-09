@@ -2,8 +2,8 @@ use crate::chain::{BlockView, ChainBlock, ChainOverview, ChainStore};
 use crate::config::RuntimeConfig;
 use crate::crypto::{sha256_hex, NodeKeypair};
 use crate::dag::{
-    AuthorInfo, ChangeAction, ChangeNode, DagStore, DiffResult, FileView, ItemDagView, ItemKind,
-    MemoPayload, MemoView,
+    safe_memo_filename, AuthorInfo, ChangeAction, ChangeNode, DagStore, DiffResult, FileView,
+    ItemDagView, ItemKind, MemoPayload, MemoView,
 };
 use crate::db::SqliteStore;
 use anyhow::{anyhow, Result};
@@ -99,8 +99,60 @@ impl WorkspaceManager {
         &self.db
     }
 
+    pub fn memos_md_dir(&self) -> PathBuf {
+        self.config.data_dir.join("memos")
+    }
+
+    pub async fn sync_memos_md_dir(&self) -> Result<()> {
+        let dir = self.memos_md_dir();
+        fs::create_dir_all(&dir)?;
+
+        let memos = self.list_memos().await;
+        let mut expected: HashMap<String, Vec<u8>> = HashMap::new();
+        for m in memos {
+            if m.deleted {
+                continue;
+            }
+            let filename = safe_memo_filename(&m.title, &m.id);
+            let payload = MemoPayload {
+                id: m.id,
+                title: m.title,
+                content: m.content,
+                tags: m.tags,
+                pinned: m.pinned,
+            };
+            expected.insert(filename, payload.to_markdown_bytes());
+        }
+
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if !expected.contains_key(name) {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (name, bytes) in expected {
+            let path = dir.join(name);
+            let needs_write = match fs::read(&path) {
+                Ok(existing) => existing != bytes,
+                Err(_) => true,
+            };
+            if needs_write {
+                fs::write(&path, &bytes)?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn initialize_and_reconcile(self: &Arc<Self>) -> Result<()> {
         self.reconcile_shared_dir().await?;
+        let _ = self.sync_memos_md_dir().await;
         Ok(())
     }
 
@@ -482,7 +534,7 @@ impl WorkspaceManager {
             tags: clean_tags,
             pinned,
         };
-        let bytes = serde_json::to_vec(&payload)?;
+        let bytes = payload.to_markdown_bytes();
         let size = bytes.len() as u64;
 
         let (node, memo_view) = {
@@ -508,6 +560,7 @@ impl WorkspaceManager {
             (node, view)
         };
 
+        let _ = self.sync_memos_md_dir().await;
         let _ = self.local_commit_tx.send(item_key.clone());
         let _ = self.events_tx.send(WorkspaceEvent::WorkspaceUpdated {
             reason: "memo_saved".into(),
@@ -515,6 +568,24 @@ impl WorkspaceManager {
             conflicted: memo_view.conflicted,
         });
         Ok((memo_view, node))
+    }
+
+    pub async fn export_memo_markdown(&self, memo_id: &str) -> Result<(String, Vec<u8>)> {
+        let memo = self
+            .list_memos()
+            .await
+            .into_iter()
+            .find(|m| m.id == memo_id && !m.deleted)
+            .ok_or_else(|| anyhow!("memo not found"))?;
+        let filename = safe_memo_filename(&memo.title, &memo.id);
+        let payload = MemoPayload {
+            id: memo.id,
+            title: memo.title,
+            content: memo.content,
+            tags: memo.tags,
+            pinned: memo.pinned,
+        };
+        Ok((filename, payload.to_markdown_bytes()))
     }
 
     pub async fn delete_memo(&self, memo_id: &str) -> Result<ChangeNode> {
@@ -540,6 +611,7 @@ impl WorkspaceManager {
             )?;
             node
         };
+        let _ = self.sync_memos_md_dir().await;
         let _ = self.local_commit_tx.send(item_key.clone());
         let _ = self.events_tx.send(WorkspaceEvent::WorkspaceUpdated {
             reason: "memo_deleted".into(),
@@ -633,6 +705,8 @@ impl WorkspaceManager {
 
         if let Some(rel_path) = item_key.strip_prefix("file:") {
             self.apply_file_tip_to_disk(rel_path).await?;
+        } else if item_key.starts_with("memo:") {
+            let _ = self.sync_memos_md_dir().await;
         }
 
         let _ = self.local_commit_tx.send(item_key.to_string());
@@ -656,6 +730,7 @@ impl WorkspaceManager {
                 tracing::warn!("Failed applying file {} during chain rollback: {}", rel, e);
             }
         }
+        let _ = self.sync_memos_md_dir().await;
 
         let _ = self.local_commit_tx.send(block.block_hash.clone());
         let _ = self.events_tx.send(WorkspaceEvent::WorkspaceUpdated {
@@ -696,7 +771,7 @@ impl WorkspaceManager {
                 let short = &branch.id[..6.min(branch.id.len())];
                 match branch.kind {
                     ItemKind::Memo => {
-                        if let Ok(mut payload) = serde_json::from_slice::<MemoPayload>(&bytes) {
+                        if let Ok(mut payload) = MemoPayload::from_blob_bytes(None, &bytes) {
                             payload.id = Uuid::new_v4().to_string();
                             payload.title = format!(
                                 "{} (Branch {} #{})",
@@ -735,6 +810,8 @@ impl WorkspaceManager {
 
         if let Some(rel_path) = item_key.strip_prefix("file:") {
             self.apply_file_tip_to_disk(rel_path).await?;
+        } else if item_key.starts_with("memo:") {
+            let _ = self.sync_memos_md_dir().await;
         }
 
         let _ = self.local_commit_tx.send(item_key.to_string());
@@ -760,6 +837,7 @@ impl WorkspaceManager {
         }
 
         if outcome.new_blocks > 0 {
+            let _ = self.sync_memos_md_dir().await;
             let _ = self.events_tx.send(WorkspaceEvent::WorkspaceUpdated {
                 reason: "remote_chain_sync".into(),
                 item_key: None,

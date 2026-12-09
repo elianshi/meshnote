@@ -858,12 +858,13 @@ impl ChainStore {
             };
             let seq = self.tx_to_seq(item_key, &active_idx.tx.tx_hash);
             let active_node = self.tx_to_change_node(active_idx, Some(seq));
+            let fallback_id = head.item_key.strip_prefix("memo:");
             let memo_payload = if head.kind == ItemKind::Memo {
                 active_node
                     .blob_hash
                     .as_deref()
                     .and_then(|h| dag.read_blob_bytes(h).ok())
-                    .and_then(|b| serde_json::from_slice::<MemoPayload>(&b).ok())
+                    .and_then(|b| MemoPayload::from_blob_bytes(fallback_id, &b).ok())
             } else {
                 None
             };
@@ -973,7 +974,7 @@ impl ChainStore {
 
             if let Some(ref hash) = active.tx.blob_hash {
                 if let Ok(bytes) = dag.read_blob_bytes(hash) {
-                    if let Ok(payload) = serde_json::from_slice::<MemoPayload>(&bytes) {
+                    if let Ok(payload) = MemoPayload::from_blob_bytes(Some(&id), &bytes) {
                         memos.push(MemoView {
                             id: payload.id,
                             item_key: item_key.clone(),
@@ -1551,7 +1552,7 @@ fn extract_text(kind: ItemKind, bytes: &[u8]) -> Option<String> {
     }
     match kind {
         ItemKind::Memo => {
-            let memo: MemoPayload = serde_json::from_slice(bytes).ok()?;
+            let memo = MemoPayload::from_blob_bytes(None, bytes).ok()?;
             let tags = if memo.tags.is_empty() {
                 String::new()
             } else {

@@ -45,6 +45,212 @@ pub struct MemoPayload {
     pub pinned: bool,
 }
 
+impl MemoPayload {
+    /// Serializes the memo as UTF-8 Markdown with YAML frontmatter.
+    pub fn to_markdown_bytes(&self) -> Vec<u8> {
+        let id_json = serde_json::to_string(&self.id).unwrap_or_else(|_| "\"\"".into());
+        let title_json = serde_json::to_string(&self.title).unwrap_or_else(|_| "\"\"".into());
+        let tags_json = serde_json::to_string(&self.tags).unwrap_or_else(|_| "[]".into());
+        let mut out = format!(
+            "---\nid: {id_json}\ntitle: {title_json}\ntags: {tags_json}\npinned: {}\n---\n\n{}",
+            self.pinned, self.content
+        );
+        if !self.content.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.into_bytes()
+    }
+
+    /// Parses either UTF-8 Markdown (with or without YAML frontmatter) or a legacy JSON MemoPayload blob.
+    pub fn from_blob_bytes(fallback_id: Option<&str>, bytes: &[u8]) -> anyhow::Result<Self> {
+        let trimmed_bytes = bytes
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map(|i| &bytes[i..])
+            .unwrap_or(&[]);
+        if trimmed_bytes.starts_with(b"{") {
+            if let Ok(mut payload) = serde_json::from_slice::<MemoPayload>(bytes) {
+                if payload.id.is_empty() {
+                    if let Some(id) = fallback_id {
+                        payload.id = id.to_string();
+                    }
+                }
+                return Ok(payload);
+            }
+        }
+
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|e| anyhow::anyhow!("memo blob is not valid UTF-8 markdown: {e}"))?;
+        let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let default_id = || {
+            fallback_id
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        };
+
+        if let Some((frontmatter, body)) = split_frontmatter(text) {
+            let mut id = String::new();
+            let mut title = String::new();
+            let mut tags: Vec<String> = Vec::new();
+            let mut pinned = false;
+            let mut in_tags_list = false;
+
+            for line in frontmatter.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if in_tags_list {
+                    if let Some(item) = trimmed.strip_prefix("- ") {
+                        let parsed = parse_yaml_scalar(item.trim());
+                        if !parsed.is_empty() {
+                            tags.push(parsed);
+                        }
+                        continue;
+                    }
+                    in_tags_list = false;
+                }
+                let Some((key, val)) = line.split_once(':') else {
+                    continue;
+                };
+                let key = key.trim();
+                let val = val.trim();
+                match key {
+                    "id" => id = parse_yaml_scalar(val),
+                    "title" => title = parse_yaml_scalar(val),
+                    "pinned" => pinned = matches!(val.to_ascii_lowercase().as_str(), "true" | "yes" | "1"),
+                    "tags" => {
+                        if val.is_empty() {
+                            in_tags_list = true;
+                        } else if let Ok(parsed) = serde_json::from_str::<Vec<String>>(val) {
+                            tags = parsed.into_iter().filter(|t| !t.trim().is_empty()).collect();
+                        } else {
+                            let inner = val.trim_start_matches('[').trim_end_matches(']');
+                            tags = inner
+                                .split(',')
+                                .map(|s| parse_yaml_scalar(s.trim()))
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if id.is_empty() {
+                id = default_id();
+            }
+            let content = body.trim_end_matches('\n').to_string();
+            if title.is_empty() {
+                title = infer_markdown_title(&content).unwrap_or_else(|| "未命名备忘录".into());
+            }
+            return Ok(MemoPayload {
+                id,
+                title,
+                content,
+                tags,
+                pinned,
+            });
+        }
+
+        let content = text.trim_end_matches('\n').to_string();
+        let title = infer_markdown_title(&content).unwrap_or_else(|| "未命名备忘录".into());
+        Ok(MemoPayload {
+            id: default_id(),
+            title,
+            content,
+            tags: Vec::new(),
+            pinned: false,
+        })
+    }
+}
+
+pub fn safe_memo_filename(title: &str, id: &str) -> String {
+    let cleaned: String = title
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    let stem: String = if trimmed.is_empty() {
+        "memo".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    };
+    let short_id: String = id.chars().take(8).collect();
+    if short_id.is_empty() {
+        format!("{stem}.md")
+    } else {
+        format!("{stem}-{short_id}.md")
+    }
+}
+
+fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
+    let rest = text
+        .strip_prefix("---\r\n")
+        .or_else(|| text.strip_prefix("---\n"))?;
+    let mut offset = 0usize;
+    for segment in rest.split_inclusive('\n') {
+        let line = segment.trim_end_matches(&['\r', '\n'][..]);
+        if line == "---" {
+            let fm = &rest[..offset];
+            let mut body = &rest[offset + segment.len()..];
+            if let Some(stripped) = body.strip_prefix("\r\n") {
+                body = stripped;
+            } else if let Some(stripped) = body.strip_prefix('\n') {
+                body = stripped;
+            }
+            return Some((fm, body));
+        }
+        offset += segment.len();
+    }
+    if rest.trim() == "---" {
+        return Some(("", ""));
+    }
+    None
+}
+
+fn parse_yaml_scalar(val: &str) -> String {
+    let trimmed = val.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') {
+        if let Ok(parsed) = serde_json::from_str::<String>(trimmed) {
+            return parsed;
+        }
+    }
+    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    trimmed.to_string()
+}
+
+fn infer_markdown_title(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                return Some(t.chars().take(120).collect());
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                return Some(t.chars().take(120).collect());
+            }
+        }
+        break;
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct CanonicalNodeBody<'a> {
     parents: &'a [String],
@@ -411,12 +617,13 @@ impl DagStore {
         let Some(active) = self.nodes.get(&head.active_tip) else {
             return;
         };
+        let fallback_id = head.item_key.strip_prefix("memo:");
         let memo_payload = if head.kind == ItemKind::Memo {
             active
                 .blob_hash
                 .as_deref()
                 .and_then(|h| self.read_blob_bytes(h).ok())
-                .and_then(|b| serde_json::from_slice::<MemoPayload>(&b).ok())
+                .and_then(|b| MemoPayload::from_blob_bytes(fallback_id, &b).ok())
         } else {
             None
         };
@@ -767,7 +974,7 @@ impl DagStore {
 
             if let Some(ref hash) = active.blob_hash {
                 if let Ok(bytes) = self.read_blob_bytes(hash) {
-                    if let Ok(payload) = serde_json::from_slice::<MemoPayload>(&bytes) {
+                    if let Ok(payload) = MemoPayload::from_blob_bytes(Some(&id), &bytes) {
                         memos.push(MemoView {
                             id: payload.id,
                             item_key: head.item_key.clone(),
@@ -1004,7 +1211,7 @@ fn extract_diffable_text(kind: ItemKind, bytes: &[u8]) -> Option<String> {
     }
     match kind {
         ItemKind::Memo => {
-            let memo: MemoPayload = serde_json::from_slice(bytes).ok()?;
+            let memo = MemoPayload::from_blob_bytes(None, bytes).ok()?;
             let tags = if memo.tags.is_empty() {
                 String::new()
             } else {

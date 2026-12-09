@@ -816,3 +816,121 @@ async fn test_public_chain_signatures_fork_reanchor_and_chain_rollback() {
     let _g = create_genesis_block("main");
     let _: Option<ChainTx> = None;
 }
+
+#[tokio::test]
+async fn test_markdown_memo_storage_mirror_and_import_export() {
+    use meshnote::dag::{safe_memo_filename, MemoPayload};
+
+    let sample = MemoPayload {
+        id: "memo-md-01".into(),
+        title: "周会纪要: v0.4.1".into(),
+        content: "# 待办\n\n- [ ] 测试 Markdown\n\n| 列A | 列B |\n| --- | --- |\n| 1 | 2 |".into(),
+        tags: vec!["会议".into(), "markdown".into()],
+        pinned: true,
+    };
+    let md_bytes = sample.to_markdown_bytes();
+    let md_str = std::str::from_utf8(&md_bytes).unwrap();
+    assert!(md_str.starts_with("---\nid: \"memo-md-01\""));
+    let parsed_md = MemoPayload::from_blob_bytes(None, &md_bytes).unwrap();
+    assert_eq!(parsed_md, sample);
+
+    // Backward compatibility with legacy JSON blob
+    let legacy_json = serde_json::to_vec(&sample).unwrap();
+    let parsed_legacy = MemoPayload::from_blob_bytes(None, &legacy_json).unwrap();
+    assert_eq!(parsed_legacy, sample);
+
+    // Plain Markdown without frontmatter infers title from first # Heading
+    let plain = b"# External Spec\n\nHello **MeshNote**\n";
+    let parsed_plain = MemoPayload::from_blob_bytes(Some("ext-1"), plain).unwrap();
+    assert_eq!(parsed_plain.id, "ext-1");
+    assert_eq!(parsed_plain.title, "External Spec");
+    assert!(parsed_plain.content.contains("Hello **MeshNote**"));
+
+    let dir_a = TempDir::new().unwrap();
+    let cfg_a = make_test_config(&dir_a, "node-md", "MdNode", "linux", "room-md", vec![]);
+    let node_a = start_node(cfg_a).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", node_a.http_port);
+    let client = reqwest::Client::new();
+
+    // Save memo and confirm blob is UTF-8 Markdown + <data_dir>/memos/*.md mirror exists (not in shared_dir)
+    let (memo, _node) = node_a
+        .workspace
+        .save_memo(
+            Some("memo-live-1".into()),
+            "架构设计".into(),
+            "正文内容\n\n- [x] 已完成".into(),
+            vec!["设计".into()],
+            true,
+        )
+        .await
+        .unwrap();
+    let mirror_name = safe_memo_filename(&memo.title, &memo.id);
+    let mirror_path = dir_a.path().join("memos").join(&mirror_name);
+    assert!(mirror_path.is_file(), "Expected Markdown mirror at {:?}", mirror_path);
+    assert!(
+        !dir_a.path().join("shared").join(&mirror_name).exists(),
+        "Memo mirror must stay outside shared_dir to prevent duplicate file tx"
+    );
+    let mirror_txt = fs::read_to_string(&mirror_path).unwrap();
+    assert!(mirror_txt.contains("title: \"架构设计\""));
+    assert!(mirror_txt.contains("正文内容"));
+
+    // Verify chain blob on disk is Markdown frontmatter rather than JSON
+    let head = node_a.workspace.list_blocks(5).await;
+    let memo_blob_hash = head
+        .iter()
+        .flat_map(|b| b.txs.iter())
+        .find(|t| t.item_key == "memo:memo-live-1")
+        .unwrap()
+        .blob_hash
+        .clone()
+        .unwrap();
+    let blob_raw = node_a
+        .workspace
+        .dag
+        .read()
+        .await
+        .read_blob_bytes(&memo_blob_hash)
+        .unwrap();
+    assert!(blob_raw.starts_with(b"---\n"));
+
+    // Export memo via GET /api/memos/:id/export
+    let export_resp = client
+        .get(format!("{}/api/memos/memo-live-1/export", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), 200);
+    assert!(export_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/markdown"));
+    let exported_body = export_resp.text().await.unwrap();
+    assert_eq!(exported_body, mirror_txt);
+
+    // Import an external .md file via multipart POST /api/memos/import
+    let form = reqwest::multipart::Form::new().part(
+        "files",
+        reqwest::multipart::Part::bytes(b"Body without frontmatter\n\n- item 1\n".to_vec())
+            .file_name("Imported Checklist.md"),
+    );
+    let imp_res: Value = client
+        .post(format!("{}/api/memos/import", base))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imp_res["ok"], true);
+    assert_eq!(imp_res["count"], 1);
+    assert_eq!(imp_res["memos"][0]["title"], "Imported Checklist");
+
+    // Deleting original memo removes its .md mirror file cleanly
+    node_a.workspace.delete_memo("memo-live-1").await.unwrap();
+    assert!(!mirror_path.exists());
+}

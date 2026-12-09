@@ -43,7 +43,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/github/cache", post(cache_github_release_asset))
         .route("/api/install/download", get(download_platform_binary))
         .route("/api/memos", get(list_memos).post(create_memo))
+        .route("/api/memos/import", post(import_memos))
         .route("/api/memos/:id", put(update_memo).delete(delete_memo))
+        .route("/api/memos/:id/export", get(export_memo_md))
         .route("/api/files", get(list_files).delete(delete_file))
         .route("/api/files/upload", post(upload_files))
         .route("/api/files/text", put(save_text_file))
@@ -99,6 +101,7 @@ struct InfoResponse {
     discovery_port: u16,
     lan_ips: Vec<String>,
     shared_dir: String,
+    memos_dir: String,
     data_dir: String,
     db_path: String,
     db_size_bytes: u64,
@@ -131,6 +134,7 @@ async fn get_info(State(state): State<AppState>) -> Json<InfoResponse> {
         discovery_port: cfg.discovery_port,
         lan_ips,
         shared_dir: cfg.shared_dir.display().to_string(),
+        memos_dir: state.workspace.memos_md_dir().display().to_string(),
         data_dir: cfg.data_dir.display().to_string(),
         db_path,
         db_size_bytes,
@@ -706,6 +710,144 @@ async fn delete_memo(
     Ok(Json(serde_json::json!({ "ok": true, "node": node })))
 }
 
+async fn export_memo_md(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, (StatusCode, String)> {
+    let (filename, bytes) = state
+        .workspace
+        .export_memo_markdown(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let ascii_fallback: String = filename
+        .chars()
+        .map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' })
+        .collect();
+    let encoded_name = percent_encode_component(&filename);
+    let disposition = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_fallback, encoded_name
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .body(Body::from(bytes))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct ImportMemoJsonReq {
+    #[serde(default)]
+    filename: Option<String>,
+    markdown: String,
+}
+
+async fn import_memos(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    use axum::extract::FromRequest;
+
+    let ct = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut entries: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+    if ct.starts_with("multipart/form-data") {
+        let mut mp = Multipart::from_request(req, &state)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        while let Some(field) = mp
+            .next_field()
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        {
+            let fname = field.file_name().map(|s| s.to_string());
+            let data = field
+                .bytes()
+                .await
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            if !data.is_empty() {
+                entries.push((fname, data.to_vec()));
+            }
+        }
+    } else {
+        let body = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        if ct.contains("application/json") {
+            if let Ok(single) = serde_json::from_slice::<ImportMemoJsonReq>(&body) {
+                entries.push((single.filename, single.markdown.into_bytes()));
+            } else {
+                let list = serde_json::from_slice::<Vec<ImportMemoJsonReq>>(&body)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {e}")))?;
+                for item in list {
+                    entries.push((item.filename, item.markdown.into_bytes()));
+                }
+            }
+        } else {
+            entries.push((None, body.to_vec()));
+        }
+    }
+
+    if entries.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "No markdown content provided".into()));
+    }
+
+    let mut imported = Vec::new();
+    for (fname, raw_bytes) in entries {
+        let mut payload = MemoPayload::from_blob_bytes(None, &raw_bytes)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        if payload.title == "未命名备忘录" {
+            if let Some(ref name) = fname {
+                let stem = std::path::Path::new(name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(stem) = stem {
+                    payload.title = stem.to_string();
+                }
+            }
+        }
+        let (memo, _node) = state
+            .workspace
+            .save_memo(
+                Some(payload.id),
+                payload.title,
+                payload.content,
+                payload.tags,
+                payload.pinned,
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        imported.push(memo);
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "count": imported.len(),
+        "memos": imported,
+    })))
+}
+
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::new();
+    for b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                out.push(*b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 async fn list_files(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.workspace.list_files().await)
 }
@@ -893,14 +1035,15 @@ async fn get_node_content(
 
     match node.kind {
         ItemKind::Memo => {
-            let memo: MemoPayload = serde_json::from_slice(&bytes)
+            let memo = MemoPayload::from_blob_bytes(node.item_key.strip_prefix("memo:"), &bytes)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let markdown_doc = String::from_utf8_lossy(&memo.to_markdown_bytes()).to_string();
             Ok(Json(serde_json::json!({
                 "node": node,
                 "deleted": false,
                 "is_text": true,
                 "memo": memo,
-                "text": format!("# {}\n\n{}", memo.title, memo.content),
+                "text": markdown_doc,
             })))
         }
         ItemKind::File => {
