@@ -1,5 +1,6 @@
 use crate::crypto::sha256_hex;
-use anyhow::{anyhow, Context, Result};
+use crate::db::{SqliteStore, INLINE_BLOB_LIMIT};
+use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -8,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,8 +187,8 @@ pub struct IngestOutcome {
 
 pub struct DagStore {
     meta_dir: PathBuf,
-    nodes_dir: PathBuf,
     blobs_dir: PathBuf,
+    db: Arc<SqliteStore>,
     nodes: HashMap<String, ChangeNode>,
     item_nodes: HashMap<String, Vec<String>>,
     item_heads: HashMap<String, ItemHeadState>,
@@ -194,38 +196,66 @@ pub struct DagStore {
 
 impl DagStore {
     pub fn open(meta_dir: &Path) -> Result<Self> {
-        let nodes_dir = meta_dir.join("nodes");
         let blobs_dir = meta_dir.join("blobs");
-        fs::create_dir_all(&nodes_dir)?;
         fs::create_dir_all(&blobs_dir)?;
+        let db = Arc::new(SqliteStore::open(meta_dir)?);
 
         let mut store = Self {
             meta_dir: meta_dir.to_path_buf(),
-            nodes_dir,
             blobs_dir,
+            db,
             nodes: HashMap::new(),
             item_nodes: HashMap::new(),
             item_heads: HashMap::new(),
         };
-        store.reload_from_disk()?;
+        store.migrate_legacy_nodes_if_any()?;
+        store.reload_from_db()?;
         Ok(store)
     }
 
-    pub fn reload_from_disk(&mut self) -> Result<()> {
-        self.nodes.clear();
-        self.item_nodes.clear();
-        self.item_heads.clear();
+    pub fn db(&self) -> &Arc<SqliteStore> {
+        &self.db
+    }
 
-        for entry in fs::read_dir(&self.nodes_dir)? {
+    fn migrate_legacy_nodes_if_any(&self) -> Result<()> {
+        let legacy_nodes_dir = self.meta_dir.join("nodes");
+        if !legacy_nodes_dir.is_dir() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&legacy_nodes_dir)? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let raw = fs::read(&path)
-                .with_context(|| format!("failed reading node file {}", path.display()))?;
-            let node: ChangeNode = serde_json::from_slice(&raw)
-                .with_context(|| format!("failed parsing node file {}", path.display()))?;
+            if let Ok(raw) = fs::read(&path) {
+                if let Ok(node) = serde_json::from_slice::<ChangeNode>(&raw) {
+                    if node.verify_id() {
+                        if let Some(ref h) = node.blob_hash {
+                            let bp = self.blob_path(h);
+                            if bp.is_file() {
+                                let inline = fs::metadata(&bp)
+                                    .ok()
+                                    .filter(|m| m.len() as usize <= INLINE_BLOB_LIMIT)
+                                    .and_then(|_| fs::read(&bp).ok());
+                                let _ = self.db.record_blob(h, node.size, inline.as_deref());
+                            }
+                        }
+                        let _ = self.db.insert_change_node(&node);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reload_from_db(&mut self) -> Result<()> {
+        self.nodes.clear();
+        self.item_nodes.clear();
+        self.item_heads.clear();
+
+        let all = self.db.load_all_nodes()?;
+        for node in all {
             if !node.verify_id() {
                 tracing::warn!("Skipping corrupted node with mismatched ID: {}", node.id);
                 continue;
@@ -246,6 +276,7 @@ impl DagStore {
         let item_keys: Vec<String> = self.item_nodes.keys().cloned().collect();
         for key in item_keys {
             self.recompute_item_head(&key);
+            self.sync_projection_for_item(&key);
         }
         Ok(())
     }
@@ -259,31 +290,32 @@ impl DagStore {
     }
 
     pub fn has_blob(&self, hash: &str) -> bool {
-        is_valid_sha256_hex(hash) && self.blob_path(hash).is_file()
+        is_valid_sha256_hex(hash)
+            && (self.blob_path(hash).is_file() || self.db.has_blob_record(hash))
     }
 
     pub fn write_blob_bytes(&self, data: &[u8]) -> Result<String> {
         let hash = sha256_hex(data);
         let target = self.blob_path(&hash);
-        if target.exists() {
-            return Ok(hash);
-        }
-        let tmp = self
-            .blobs_dir
-            .join(format!("{}.{}.tmp", hash, Uuid::new_v4()));
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(data)?;
-            f.sync_all()?;
-        }
-        if let Err(e) = fs::rename(&tmp, &target) {
-            if target.exists() {
-                let _ = fs::remove_file(&tmp);
-            } else {
-                let _ = fs::remove_file(&tmp);
-                return Err(e.into());
+        if !target.exists() {
+            let tmp = self
+                .blobs_dir
+                .join(format!("{}.{}.tmp", hash, Uuid::new_v4()));
+            {
+                let mut f = File::create(&tmp)?;
+                f.write_all(data)?;
+                f.sync_all()?;
+            }
+            if let Err(e) = fs::rename(&tmp, &target) {
+                if target.exists() {
+                    let _ = fs::remove_file(&tmp);
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
             }
         }
+        self.db.record_blob(&hash, data.len() as u64, Some(data))?;
         Ok(hash)
     }
 
@@ -321,12 +353,21 @@ impl DagStore {
                 return Err(e.into());
             }
         }
+        let inline = if total as usize <= INLINE_BLOB_LIMIT {
+            fs::read(&target).ok()
+        } else {
+            None
+        };
+        self.db.record_blob(&hash, total, inline.as_deref())?;
         Ok((hash, total))
     }
 
     pub fn read_blob_bytes(&self, hash: &str) -> Result<Vec<u8>> {
         if !is_valid_sha256_hex(hash) {
             return Err(anyhow!("invalid blob hash"));
+        }
+        if let Some(inline) = self.db.read_inline_blob(hash) {
+            return Ok(inline);
         }
         let data = fs::read(self.blob_path(hash))?;
         Ok(data)
@@ -360,28 +401,28 @@ impl DagStore {
     }
 
     fn persist_node(&self, node: &ChangeNode) -> Result<()> {
-        let target = self.nodes_dir.join(format!("{}.json", node.id));
-        if target.exists() {
-            return Ok(());
-        }
-        let tmp = self
-            .nodes_dir
-            .join(format!("{}.{}.tmp", node.id, Uuid::new_v4()));
-        let bytes = serde_json::to_vec_pretty(node)?;
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        if let Err(e) = fs::rename(&tmp, &target) {
-            if target.exists() {
-                let _ = fs::remove_file(&tmp);
-            } else {
-                let _ = fs::remove_file(&tmp);
-                return Err(e.into());
-            }
-        }
-        Ok(())
+        self.db.insert_change_node(node)
+    }
+
+    fn sync_projection_for_item(&self, item_key: &str) {
+        let Some(head) = self.item_heads.get(item_key) else {
+            return;
+        };
+        let Some(active) = self.nodes.get(&head.active_tip) else {
+            return;
+        };
+        let memo_payload = if head.kind == ItemKind::Memo {
+            active
+                .blob_hash
+                .as_deref()
+                .and_then(|h| self.read_blob_bytes(h).ok())
+                .and_then(|b| serde_json::from_slice::<MemoPayload>(&b).ok())
+        } else {
+            None
+        };
+        let _ = self
+            .db
+            .upsert_item_projection(head, active, memo_payload.as_ref());
     }
 
     fn recompute_item_head(&mut self, item_key: &str) -> Option<ItemHeadState> {
@@ -582,8 +623,10 @@ impl DagStore {
             .entry(node.item_key.clone())
             .or_default()
             .push(node.id.clone());
+        let key = node.item_key.clone();
         self.nodes.insert(node.id.clone(), node.clone());
-        self.recompute_item_head(&node.item_key);
+        self.recompute_item_head(&key);
+        self.sync_projection_for_item(&key);
 
         Ok(node)
     }
@@ -627,6 +670,7 @@ impl DagStore {
         let new_head = self
             .recompute_item_head(&item_key)
             .ok_or_else(|| anyhow!("failed to recompute head"))?;
+        self.sync_projection_for_item(&item_key);
 
         let active_tip_changed = prev_active.as_deref() != Some(new_head.active_tip.as_str());
 

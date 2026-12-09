@@ -29,6 +29,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/install.sh", get(install_unix_script))
         .route("/install.ps1", get(install_windows_ps1))
         .route("/install.cmd", get(install_windows_cmd))
+        .route("/deploy/windows", get(install_windows_cmd))
+        .route("/deploy/linux", get(deploy_linux_script))
+        .route("/deploy/macos.zip", get(deploy_macos_zip))
         .route("/api/info", get(get_info))
         .route("/api/peers", get(get_peers).post(add_peer))
         .route("/api/sync", post(trigger_sync))
@@ -85,6 +88,8 @@ struct InfoResponse {
     lan_ips: Vec<String>,
     shared_dir: String,
     data_dir: String,
+    db_path: String,
+    db_size_bytes: u64,
     update_status: UpdateStatusView,
     stats: InfoStats,
 }
@@ -95,6 +100,8 @@ async fn get_info(State(state): State<AppState>) -> Json<InfoResponse> {
     let peers = state.p2p.list_peers().await;
     let update_status = state.updater.status().await;
     let lan_ips = crate::config::detect_lan_ipv4s();
+    let db_path = state.workspace.db().db_path().display().to_string();
+    let db_size_bytes = state.workspace.db().db_size_bytes();
     let dag = state.workspace.dag.read().await;
     let memos: Vec<_> = dag.list_memos().into_iter().filter(|m| !m.deleted).collect();
     let files: Vec<_> = dag.list_files().into_iter().filter(|f| !f.deleted).collect();
@@ -118,6 +125,8 @@ async fn get_info(State(state): State<AppState>) -> Json<InfoResponse> {
         lan_ips,
         shared_dir: cfg.shared_dir.display().to_string(),
         data_dir: cfg.data_dir.display().to_string(),
+        db_path,
+        db_size_bytes,
         update_status,
         stats: InfoStats {
             memos: memos.len(),
@@ -412,7 +421,7 @@ Start-Process "http://127.0.0.1:8765"
 async fn install_windows_cmd(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let (_peer_host, http_base) = resolve_reachable_host_and_base(&headers, &state);
     let cmd = format!(
-        "@echo off\r\nchcp 65001 >nul\r\necho [MeshNote] Installing and joining LAN sync...\r\npowershell -NoProfile -ExecutionPolicy Bypass -Command \"irm '{http_base}/install.ps1' | iex\"\r\nif errorlevel 1 pause\r\n",
+        "@echo off\r\nchcp 65001 >nul\r\necho [MeshNote] One-click deploying local service & SQLite3 workspace...\r\npowershell -NoProfile -ExecutionPolicy Bypass -Command \"irm '{http_base}/install.ps1' | iex\"\r\nif errorlevel 1 pause\r\n",
         http_base = http_base
     );
 
@@ -423,9 +432,134 @@ async fn install_windows_cmd(State(state): State<AppState>, headers: HeaderMap) 
     );
     resp.headers_mut().insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"meshnote-join.cmd\""),
+        HeaderValue::from_static("attachment; filename=\"MeshNote-Deploy.cmd\""),
     );
     resp
+}
+
+async fn deploy_linux_script(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    install_unix_script(
+        State(state),
+        headers,
+        Query(ScriptQuery {
+            download: Some("true".to_string()),
+        }),
+    )
+    .await
+}
+
+async fn deploy_macos_zip(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (peer_host, http_base) = resolve_reachable_host_and_base(&headers, &state);
+    let p2p_port = state.p2p.p2p_port().await;
+    let secret = escape_sh_single(&state.workspace.config.secret);
+    let peer_addr = format!("{}:{}", peer_host, p2p_port);
+
+    let command_script = format!(
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         ARCH_RAW=\"$(uname -m)\"\n\
+         case \"$ARCH_RAW\" in\n\
+           arm64|aarch64) PLAT=\"macos-aarch64\" ;;\n\
+           x86_64|amd64) PLAT=\"macos-x86_64\" ;;\n\
+           *) echo \"Unsupported Mac arch: $ARCH_RAW\"; exit 1 ;;\n\
+         esac\n\
+         INSTALL_DIR=\"$HOME/.meshnote-bin\"\n\
+         BIN=\"$INSTALL_DIR/meshnote\"\n\
+         mkdir -p \"$INSTALL_DIR\"\n\
+         echo \"[MeshNote] Downloading $PLAT from {http_base}...\"\n\
+         curl -fL \"{http_base}/api/install/download?platform=$PLAT\" -o \"$BIN.tmp\"\n\
+         mv \"$BIN.tmp\" \"$BIN\"\n\
+         chmod +x \"$BIN\"\n\
+         xattr -d com.apple.quarantine \"$BIN\" 2>/dev/null || true\n\
+         pkill -f \"$BIN\" 2>/dev/null || true\n\
+         nohup \"$BIN\" --secret '{secret}' --peer '{peer_addr}' >/tmp/meshnote.log 2>&1 &\n\
+         sleep 1\n\
+         echo \"[MeshNote] Local service started! SQLite3 DB: $HOME/.meshnote-workspace/.meshnote/meshnote.db\"\n\
+         open \"http://127.0.0.1:8765\" >/dev/null 2>&1 || true\n",
+        http_base = http_base,
+        secret = secret,
+        peer_addr = peer_addr
+    );
+
+    let zip_bytes = build_single_executable_zip("MeshNote-Deploy.command", command_script.as_bytes());
+    let mut resp = Response::new(Body::from(zip_bytes));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"MeshNote-Deploy-macOS.zip\""),
+    );
+    resp
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_single_executable_zip(filename: &str, data: &[u8]) -> Vec<u8> {
+    let name_bytes = filename.as_bytes();
+    let crc = crc32_ieee(data);
+    let size = data.len() as u32;
+    let name_len = name_bytes.len() as u16;
+
+    let mut out = Vec::with_capacity(data.len() + 128);
+    // Local file header
+    out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
+    out.extend_from_slice(&0u16.to_le_bytes()); // method: STORE
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(name_bytes);
+    out.extend_from_slice(data);
+
+    let cd_offset = out.len() as u32;
+    // Central directory header (Unix version made by = 3, mode 0100755)
+    out.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+    out.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // version made by: Unix
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
+    out.extend_from_slice(&0u16.to_le_bytes()); // method: STORE
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+    out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+    out.extend_from_slice(&(0o100755u32 << 16).to_le_bytes()); // external attrs (+x)
+    out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+    out.extend_from_slice(name_bytes);
+
+    let cd_size = (out.len() as u32) - cd_offset;
+    // End of central directory
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }
 
 async fn get_updates(State(state): State<AppState>) -> impl IntoResponse {

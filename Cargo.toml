@@ -1,6 +1,6 @@
 [package]
 name = "meshnote"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Cross-platform LAN P2P shared files & memos system with immutable DAG change nodes"
 
@@ -31,6 +31,7 @@ bytes = "1"
 futures = "0.3"
 mime_guess = "2"
 local-ip-address = "0.6"
+rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [dev-dependencies]

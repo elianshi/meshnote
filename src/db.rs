@@ -1,0 +1,515 @@
+use crate::dag::{ChangeAction, ChangeNode, ItemHeadState, ItemKind, MemoPayload};
+use anyhow::Result;
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub const INLINE_BLOB_LIMIT: usize = 512 * 1024;
+
+pub struct SqliteStore {
+    db_path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    pub fn open(meta_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(meta_dir)?;
+        let db_path = meta_dir.join("meshnote.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+
+        let store = Self {
+            db_path,
+            conn: Mutex::new(conn),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn db_size_bytes(&self) -> u64 {
+        fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS kv_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS change_nodes (
+                id TEXT PRIMARY KEY,
+                item_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                action TEXT NOT NULL,
+                blob_hash TEXT,
+                size INTEGER NOT NULL,
+                title TEXT,
+                summary TEXT NOT NULL,
+                author_node_id TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                author_os TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                parents_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_change_nodes_item
+                ON change_nodes(item_key, seq, timestamp_ms);
+            CREATE INDEX IF NOT EXISTS idx_change_nodes_ts
+                ON change_nodes(timestamp_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS node_parents (
+                node_id TEXT NOT NULL,
+                parent_id TEXT NOT NULL,
+                PRIMARY KEY (node_id, parent_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS memos_current (
+                id TEXT PRIMARY KEY,
+                item_key TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                active_tip TEXT NOT NULL,
+                tips_json TEXT NOT NULL,
+                conflicted INTEGER NOT NULL DEFAULT 0,
+                node_count INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL,
+                last_author TEXT NOT NULL,
+                last_os TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS files_current (
+                rel_path TEXT PRIMARY KEY,
+                item_key TEXT NOT NULL UNIQUE,
+                blob_hash TEXT,
+                size INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                active_tip TEXT NOT NULL,
+                tips_json TEXT NOT NULL,
+                conflicted INTEGER NOT NULL DEFAULT 0,
+                node_count INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL,
+                last_author TEXT NOT NULL,
+                last_os TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS materialized_disk (
+                rel_path TEXT PRIMARY KEY,
+                synced_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS blob_objects (
+                hash TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                inline_data BLOB,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS peers_known (
+                node_id TEXT PRIMARY KEY,
+                node_name TEXT NOT NULL,
+                os_name TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                app_version TEXT NOT NULL,
+                addr TEXT NOT NULL,
+                p2p_port INTEGER NOT NULL,
+                http_port INTEGER NOT NULL,
+                last_seen_ms INTEGER NOT NULL,
+                last_sync_ms INTEGER
+            );",
+        )?;
+        Ok(())
+    }
+
+    pub fn get_kv(&self, key: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM kv_meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO kv_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_blob(&self, hash: &str, size: u64, inline_data: Option<&[u8]>) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        let data_opt = inline_data.filter(|b| b.len() <= INLINE_BLOB_LIMIT);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO blob_objects (hash, size, inline_data, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(hash) DO UPDATE SET
+               inline_data = COALESCE(blob_objects.inline_data, excluded.inline_data)",
+            params![hash, size as i64, data_opt, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn read_inline_blob(&self, hash: &str) -> Option<Vec<u8>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT inline_data FROM blob_objects WHERE hash = ?1",
+            params![hash],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
+    pub fn has_blob_record(&self, hash: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM blob_objects WHERE hash = ?1 AND inline_data IS NOT NULL",
+            params![hash],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    pub fn insert_change_node(&self, node: &ChangeNode) -> Result<()> {
+        let parents_json = serde_json::to_string(&node.parents)?;
+        let kind_str = kind_to_str(node.kind);
+        let action_str = action_to_str(node.action);
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO change_nodes (
+                id, item_key, kind, action, blob_hash, size, title, summary,
+                author_node_id, author_name, author_os, timestamp_ms, seq, parents_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                node.id,
+                node.item_key,
+                kind_str,
+                action_str,
+                node.blob_hash,
+                node.size as i64,
+                node.title,
+                node.summary,
+                node.author_node_id,
+                node.author_name,
+                node.author_os,
+                node.timestamp_ms,
+                node.seq as i64,
+                parents_json
+            ],
+        )?;
+        for parent in &node.parents {
+            tx.execute(
+                "INSERT OR IGNORE INTO node_parents (node_id, parent_id) VALUES (?1, ?2)",
+                params![node.id, parent],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_all_nodes(&self) -> Result<Vec<ChangeNode>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, item_key, kind, action, blob_hash, size, title, summary,
+                    author_node_id, author_name, author_os, timestamp_ms, seq, parents_json
+             FROM change_nodes
+             ORDER BY seq ASC, timestamp_ms ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let kind_str: String = row.get(2)?;
+            let action_str: String = row.get(3)?;
+            let parents_json: String = row.get(13)?;
+            let parents: Vec<String> = serde_json::from_str(&parents_json).unwrap_or_default();
+            let size_i64: i64 = row.get(5)?;
+            let seq_i64: i64 = row.get(12)?;
+
+            Ok(ChangeNode {
+                id: row.get(0)?,
+                item_key: row.get(1)?,
+                kind: str_to_kind(&kind_str),
+                action: str_to_action(&action_str),
+                blob_hash: row.get(4)?,
+                size: size_i64.max(0) as u64,
+                title: row.get(6)?,
+                summary: row.get(7)?,
+                author_node_id: row.get(8)?,
+                author_name: row.get(9)?,
+                author_os: row.get(10)?,
+                timestamp_ms: row.get(11)?,
+                seq: seq_i64.max(0) as u64,
+                parents,
+            })
+        })?;
+
+        let mut nodes = Vec::new();
+        for r in rows {
+            nodes.push(r?);
+        }
+        Ok(nodes)
+    }
+
+    pub fn upsert_item_projection(
+        &self,
+        head: &ItemHeadState,
+        active_node: &ChangeNode,
+        memo_payload: Option<&MemoPayload>,
+    ) -> Result<()> {
+        let tips_json = serde_json::to_string(&head.tips)?;
+        let conn = self.conn.lock().unwrap();
+
+        match head.kind {
+            ItemKind::Memo => {
+                let id = head
+                    .item_key
+                    .strip_prefix("memo:")
+                    .unwrap_or(&head.item_key);
+                let deleted = active_node.blob_hash.is_none();
+                let (title, content, tags_json, pinned) = match memo_payload {
+                    Some(m) => (
+                        m.title.as_str(),
+                        m.content.as_str(),
+                        serde_json::to_string(&m.tags)?,
+                        m.pinned,
+                    ),
+                    None => (
+                        active_node.title.as_deref().unwrap_or("Deleted Memo"),
+                        "",
+                        "[]".to_string(),
+                        false,
+                    ),
+                };
+                conn.execute(
+                    "INSERT INTO memos_current (
+                        id, item_key, title, content, tags_json, pinned, deleted,
+                        active_tip, tips_json, conflicted, node_count, updated_at_ms, last_author, last_os
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                     ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        content = excluded.content,
+                        tags_json = excluded.tags_json,
+                        pinned = excluded.pinned,
+                        deleted = excluded.deleted,
+                        active_tip = excluded.active_tip,
+                        tips_json = excluded.tips_json,
+                        conflicted = excluded.conflicted,
+                        node_count = excluded.node_count,
+                        updated_at_ms = excluded.updated_at_ms,
+                        last_author = excluded.last_author,
+                        last_os = excluded.last_os",
+                    params![
+                        id,
+                        head.item_key,
+                        title,
+                        content,
+                        tags_json,
+                        pinned as i64,
+                        deleted as i64,
+                        head.active_tip,
+                        tips_json,
+                        head.conflicted as i64,
+                        head.node_count as i64,
+                        active_node.timestamp_ms,
+                        active_node.author_name,
+                        active_node.author_os
+                    ],
+                )?;
+            }
+            ItemKind::File => {
+                let rel_path = head
+                    .item_key
+                    .strip_prefix("file:")
+                    .unwrap_or(&head.item_key);
+                let deleted = active_node.blob_hash.is_none();
+                conn.execute(
+                    "INSERT INTO files_current (
+                        rel_path, item_key, blob_hash, size, deleted,
+                        active_tip, tips_json, conflicted, node_count, updated_at_ms, last_author, last_os
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     ON CONFLICT(rel_path) DO UPDATE SET
+                        blob_hash = excluded.blob_hash,
+                        size = excluded.size,
+                        deleted = excluded.deleted,
+                        active_tip = excluded.active_tip,
+                        tips_json = excluded.tips_json,
+                        conflicted = excluded.conflicted,
+                        node_count = excluded.node_count,
+                        updated_at_ms = excluded.updated_at_ms,
+                        last_author = excluded.last_author,
+                        last_os = excluded.last_os",
+                    params![
+                        rel_path,
+                        head.item_key,
+                        active_node.blob_hash,
+                        active_node.size as i64,
+                        deleted as i64,
+                        head.active_tip,
+                        tips_json,
+                        head.conflicted as i64,
+                        head.node_count as i64,
+                        active_node.timestamp_ms,
+                        active_node.author_name,
+                        active_node.author_os
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_materialized(&self) -> HashSet<String> {
+        let conn = self.conn.lock().unwrap();
+        let mut set = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT rel_path FROM materialized_disk") {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                for r in rows.flatten() {
+                    set.insert(r);
+                }
+            }
+        }
+        set
+    }
+
+    pub fn set_materialized(&self, rel_path: &str, present: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if present {
+            let now = Utc::now().timestamp_millis();
+            conn.execute(
+                "INSERT INTO materialized_disk (rel_path, synced_at_ms) VALUES (?1, ?2)
+                 ON CONFLICT(rel_path) DO UPDATE SET synced_at_ms = excluded.synced_at_ms",
+                params![rel_path, now],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM materialized_disk WHERE rel_path = ?1",
+                params![rel_path],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn replace_materialized_all(&self, paths: &HashSet<String>) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM materialized_disk", [])?;
+        for p in paths {
+            tx.execute(
+                "INSERT INTO materialized_disk (rel_path, synced_at_ms) VALUES (?1, ?2)",
+                params![p, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_peer_record(
+        &self,
+        node_id: &str,
+        node_name: &str,
+        os_name: &str,
+        platform: &str,
+        app_version: &str,
+        addr: &str,
+        p2p_port: u16,
+        http_port: u16,
+        last_seen_ms: i64,
+        last_sync_ms: Option<i64>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO peers_known (
+                node_id, node_name, os_name, platform, app_version, addr,
+                p2p_port, http_port, last_seen_ms, last_sync_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(node_id) DO UPDATE SET
+                node_name = excluded.node_name,
+                os_name = excluded.os_name,
+                platform = excluded.platform,
+                app_version = excluded.app_version,
+                addr = excluded.addr,
+                p2p_port = excluded.p2p_port,
+                http_port = excluded.http_port,
+                last_seen_ms = excluded.last_seen_ms,
+                last_sync_ms = COALESCE(excluded.last_sync_ms, peers_known.last_sync_ms)",
+            params![
+                node_id,
+                node_name,
+                os_name,
+                platform,
+                app_version,
+                addr,
+                p2p_port as i64,
+                http_port as i64,
+                last_seen_ms,
+                last_sync_ms
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn kind_to_str(k: ItemKind) -> &'static str {
+    match k {
+        ItemKind::Memo => "memo",
+        ItemKind::File => "file",
+    }
+}
+
+fn str_to_kind(s: &str) -> ItemKind {
+    match s {
+        "memo" => ItemKind::Memo,
+        _ => ItemKind::File,
+    }
+}
+
+fn action_to_str(a: ChangeAction) -> &'static str {
+    match a {
+        ChangeAction::Create => "create",
+        ChangeAction::Update => "update",
+        ChangeAction::Delete => "delete",
+        ChangeAction::Restore => "restore",
+        ChangeAction::Merge => "merge",
+    }
+}
+
+fn str_to_action(s: &str) -> ChangeAction {
+    match s {
+        "create" => ChangeAction::Create,
+        "update" => ChangeAction::Update,
+        "delete" => ChangeAction::Delete,
+        "restore" => ChangeAction::Restore,
+        "merge" => ChangeAction::Merge,
+        _ => ChangeAction::Update,
+    }
+}

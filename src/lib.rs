@@ -1,6 +1,7 @@
 pub mod config;
 pub mod crypto;
 pub mod dag;
+pub mod db;
 pub mod github;
 pub mod p2p;
 pub mod updater;
@@ -29,12 +30,13 @@ pub struct RunningNode {
 
 pub async fn start_node(config: RuntimeConfig) -> Result<RunningNode> {
     let updater = UpdateManager::open(&config)?;
+    let workspace = WorkspaceManager::open(config.clone())?;
     let github = GithubReleaseService::open(
+        Arc::clone(workspace.db()),
         &config.meta_dir,
         config.github_repo.clone(),
         config.app_version.clone(),
     );
-    let workspace = WorkspaceManager::open(config.clone())?;
     workspace.initialize_and_reconcile().await?;
 
     let watcher = workspace.spawn_file_watcher()?;

@@ -4,6 +4,7 @@ use crate::dag::{
     AuthorInfo, ChangeAction, ChangeNode, DagStore, DiffResult, FileView, ItemDagView, ItemKind,
     MemoPayload, MemoView,
 };
+use crate::db::SqliteStore;
 use anyhow::{anyhow, Result};
 use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -40,16 +41,28 @@ pub struct WorkspaceManager {
     pub config: RuntimeConfig,
     pub author: AuthorInfo,
     pub dag: Arc<RwLock<DagStore>>,
+    pub db: Arc<SqliteStore>,
     pub events_tx: broadcast::Sender<WorkspaceEvent>,
     /// Trigger channel to wake the P2P sync engine immediately after local commits
     pub local_commit_tx: broadcast::Sender<String>,
     echo_guard: Arc<Mutex<HashMap<String, (Option<String>, Instant)>>>,
-    materialized_file: PathBuf,
 }
 
 impl WorkspaceManager {
     pub fn open(config: RuntimeConfig) -> Result<Arc<Self>> {
         let dag = DagStore::open(&config.meta_dir)?;
+        let db = Arc::clone(dag.db());
+
+        // Migrate legacy materialized.json if present
+        let legacy_mat = config.meta_dir.join("materialized.json");
+        if legacy_mat.is_file() && db.load_materialized().is_empty() {
+            if let Ok(raw) = fs::read(&legacy_mat) {
+                if let Ok(set) = serde_json::from_slice::<HashSet<String>>(&raw) {
+                    let _ = db.replace_materialized_all(&set);
+                }
+            }
+        }
+
         let author = AuthorInfo {
             node_id: config.node_id.clone(),
             node_name: config.node_name.clone(),
@@ -57,19 +70,22 @@ impl WorkspaceManager {
         };
         let (events_tx, _) = broadcast::channel(256);
         let (local_commit_tx, _) = broadcast::channel(256);
-        let materialized_file = config.meta_dir.join("materialized.json");
 
         let mgr = Arc::new(Self {
             config,
             author,
             dag: Arc::new(RwLock::new(dag)),
+            db,
             events_tx,
             local_commit_tx,
             echo_guard: Arc::new(Mutex::new(HashMap::new())),
-            materialized_file,
         });
 
         Ok(mgr)
+    }
+
+    pub fn db(&self) -> &Arc<SqliteStore> {
+        &self.db
     }
 
     pub async fn initialize_and_reconcile(self: &Arc<Self>) -> Result<()> {
@@ -78,21 +94,11 @@ impl WorkspaceManager {
     }
 
     fn load_materialized(&self) -> HashSet<String> {
-        if let Ok(raw) = fs::read(&self.materialized_file) {
-            if let Ok(set) = serde_json::from_slice::<HashSet<String>>(&raw) {
-                return set;
-            }
-        }
-        HashSet::new()
+        self.db.load_materialized()
     }
 
     fn save_materialized(&self, set: &HashSet<String>) {
-        if let Ok(bytes) = serde_json::to_vec(set) {
-            let tmp = self.materialized_file.with_extension("tmp");
-            if fs::write(&tmp, bytes).is_ok() {
-                let _ = fs::rename(&tmp, &self.materialized_file);
-            }
-        }
+        let _ = self.db.replace_materialized_all(set);
     }
 
     fn mark_echo_guard(&self, rel_path: &str, expected_hash: Option<String>) {

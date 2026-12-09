@@ -164,16 +164,27 @@ pub fn detect_lan_ipv4s() -> Vec<String> {
 
 pub fn load_or_create_node_id(meta_dir: &Path) -> anyhow::Result<String> {
     fs::create_dir_all(meta_dir)?;
-    let path = meta_dir.join("node_id");
-    if path.exists() {
-        let content = fs::read_to_string(&path)?;
-        let trimmed = content.trim();
+    let db = crate::db::SqliteStore::open(meta_dir)?;
+    if let Some(existing) = db.get_kv("node_id") {
+        let trimmed = existing.trim();
         if !trimmed.is_empty() {
             return Ok(trimmed.to_string());
         }
     }
-    let id = Uuid::new_v4().to_string();
-    fs::write(&path, &id)?;
+    let legacy_path = meta_dir.join("node_id");
+    let id = if legacy_path.exists() {
+        let content = fs::read_to_string(&legacy_path)?;
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            Uuid::new_v4().to_string()
+        }
+    } else {
+        Uuid::new_v4().to_string()
+    };
+    db.set_kv("node_id", &id)?;
+    let _ = fs::write(&legacy_path, &id);
     Ok(id)
 }
 

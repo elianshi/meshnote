@@ -1,9 +1,10 @@
+use crate::db::SqliteStore;
 use crate::updater::{SemVer, UpdateArtifactInfo, UpdateManager};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -64,21 +65,31 @@ struct RawGhRelease {
 
 pub struct GithubReleaseService {
     pub repo: String,
-    cache_path: PathBuf,
+    db: Arc<SqliteStore>,
     app_version: String,
     snapshot: RwLock<Option<GithubReleasesSnapshot>>,
 }
 
 impl GithubReleaseService {
-    pub fn open(meta_dir: &std::path::Path, repo: String, app_version: String) -> Arc<Self> {
-        let cache_path = meta_dir.join("github_releases.json");
-        let initial = fs::read(&cache_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<GithubReleasesSnapshot>(&b).ok());
+    pub fn open(
+        db: Arc<SqliteStore>,
+        meta_dir: &Path,
+        repo: String,
+        app_version: String,
+    ) -> Arc<Self> {
+        let initial = db
+            .get_kv("github_releases")
+            .and_then(|s| serde_json::from_str::<GithubReleasesSnapshot>(&s).ok())
+            .or_else(|| {
+                let legacy = meta_dir.join("github_releases.json");
+                fs::read(legacy)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<GithubReleasesSnapshot>(&b).ok())
+            });
 
         Arc::new(Self {
             repo,
-            cache_path,
+            db,
             app_version,
             snapshot: RwLock::new(initial),
         })
@@ -105,8 +116,8 @@ impl GithubReleaseService {
                     releases,
                     error: None,
                 };
-                if let Ok(bytes) = serde_json::to_vec_pretty(&snap) {
-                    let _ = fs::write(&self.cache_path, bytes);
+                if let Ok(json_str) = serde_json::to_string(&snap) {
+                    let _ = self.db.set_kv("github_releases", &json_str);
                 }
                 *self.snapshot.write().await = Some(snap.clone());
                 snap

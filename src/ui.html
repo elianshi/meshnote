@@ -188,11 +188,12 @@ tr:hover td { background: rgba(255,255,255,0.02); }
     <div class="meta-pills">
       <span id="pill-device" class="pill">加载中...</span>
       <span id="pill-version" class="pill mono">v-</span>
+      <span id="pill-db" class="pill mono" title="本地 SQLite3 存储">SQLite3: -</span>
       <span id="pill-cluster" class="pill mono">Cluster: -</span>
       <span id="pill-ws" class="pill">WS: 连接中</span>
       <span id="pill-update" class="pill conflict" style="display:none" onclick="switchTab('peers')">⬆️ 更新状态</span>
       <span id="pill-conflicts" class="pill conflict" style="display:none" onclick="openConflictFilter()">⚠️ 0 个分支冲突</span>
-      <button class="sm" onclick="switchTab('install')">📲 新设备安装/加入</button>
+      <button class="sm" onclick="switchTab('install')">🚀 一键部署本机</button>
       <button class="sm primary" onclick="triggerSync()">🔄 立即同步</button>
     </div>
   </header>
@@ -202,8 +203,16 @@ tr:hover td { background: rgba(255,255,255,0.02); }
     <button class="tab-btn" data-tab="files" onclick="switchTab('files')">📁 共享文件 <span id="cnt-files" class="badge-count">0</span></button>
     <button class="tab-btn" data-tab="nodes" onclick="switchTab('nodes')">🌿 变更节点链 (DAG) <span id="cnt-nodes" class="badge-count">0</span></button>
     <button class="tab-btn" data-tab="peers" onclick="switchTab('peers')">🌐 局域网节点 <span id="cnt-peers" class="badge-count">0</span></button>
-    <button class="tab-btn" data-tab="install" onclick="switchTab('install')">📲 一键安装与同步</button>
+    <button class="tab-btn" data-tab="install" onclick="switchTab('install')">🚀 一键部署本地服务</button>
   </nav>
+
+  <div id="remote-deploy-banner" class="conflict-banner" style="display:none;background:var(--accent-soft);border-bottom-color:rgba(59,130,246,0.45)">
+    <div id="remote-deploy-msg">🌐 你正在通过局域网访问远程节点。点击右侧按钮可在本机一键部署并启动本地 MeshNote 服务（数据自动存入本机 SQLite3 并同步）。</div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <button id="btn-jump-local" class="primary sm" style="display:none" onclick="window.open('http://127.0.0.1:8765','_blank')">✅ 本机服务已就绪 · 打开本地版</button>
+      <button class="primary sm" onclick="oneClickDeployForVisitor()">⚡ 一键部署并启动本地服务</button>
+    </div>
+  </div>
 
   <main class="main">
     <!-- MEMOS TAB -->
@@ -409,8 +418,8 @@ tr:hover td { background: rgba(255,255,255,0.02); }
             </div>
             <div style="padding:14px 16px;display:flex;flex-direction:column;gap:10px">
               <div id="lan-urls-list" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"></div>
-              <div style="font-size:12px;color:var(--muted)">
-                安装后的新设备会自动携带当前集群口令与本节点地址启动，**无需本地 Rust 环境**，启动后立即自动同步全部备忘录与共享文件。
+              <div id="local-deploy-probe" style="font-size:12px;color:var(--muted)">
+                本地节点均使用内嵌 <strong>SQLite3</strong>（<span class="mono">.meshnote/meshnote.db</span>）持久化全部备忘录、文件索引与 DAG 变更节点，部署启动后自动同步全部历史与最新数据。
               </div>
             </div>
           </div>
@@ -643,6 +652,8 @@ function renderHeader() {
   if (!i) return;
   document.getElementById('pill-device').innerHTML = `${osBadge(i.os_name)} <strong>${esc(i.node_name)}</strong> <span class="mono">:${i.p2p_port}</span>`;
   document.getElementById('pill-version').textContent = `v${i.app_version} (${i.platform})`;
+  document.getElementById('pill-db').textContent = `SQLite3: ${fmtBytes(i.db_size_bytes || 0)}`;
+  document.getElementById('pill-db').title = `SQLite3 数据库: ${i.db_path || '-'}`;
   document.getElementById('pill-cluster').textContent = `Cluster: ${i.cluster_id}`;
   document.getElementById('shared-dir-hint').textContent = `本地共享文件夹: ${i.shared_dir}`;
   document.getElementById('cnt-memos').textContent = i.stats.memos;
@@ -733,7 +744,52 @@ function selectMemo(id) {
   document.getElementById('btn-memo-del').style.display = m.deleted ? 'none' : 'inline-flex';
   document.getElementById('memo-status-badge').textContent = m.deleted ? '已删除（可从节点恢复）' : `节点 #${m.active_tip.slice(0,8)}`;
   syncEditorBanner(m);
-  renderMemoPreview();
+  async function probeLocalService() {
+  const isRemote = location.hostname !== '127.0.0.1' && location.hostname !== 'localhost';
+  const banner = document.getElementById('remote-deploy-banner');
+  if (!isRemote) {
+    banner.style.display = 'none';
+    return;
+  }
+  banner.style.display = 'flex';
+  try {
+    const res = await fetch('http://127.0.0.1:8765/api/info', { mode: 'cors' });
+    if (res.ok) {
+      const localInfo = await res.json();
+      document.getElementById('remote-deploy-msg').innerHTML =
+        `✅ 检测到本机已运行 <strong>MeshNote v${esc(localInfo.app_version)}</strong>（SQLite3: ${fmtBytes(localInfo.db_size_bytes || 0)}）`;
+      document.getElementById('btn-jump-local').style.display = 'inline-flex';
+      const probeEl = document.getElementById('local-deploy-probe');
+      if (probeEl) {
+        probeEl.innerHTML = `✅ <strong>本机服务已在线</strong>（v${esc(localInfo.app_version)} · ${esc(localInfo.db_path)}），<a href="http://127.0.0.1:8765" style="color:var(--accent)">点击进入本机工作台</a>`;
+      }
+    }
+  } catch {
+    document.getElementById('btn-jump-local').style.display = 'none';
+  }
+}
+
+function oneClickDeployForVisitor() {
+  const os = detectVisitorOs();
+  switchTab('install');
+  if (os === 'windows') {
+    window.location.href = '/deploy/windows';
+    showToast('已下载 MeshNote-Deploy.cmd，运行后将自动启动本地服务并同步数据');
+  } else if (os === 'macos') {
+    const shCmd = `curl -fsSL '${location.origin}/install.sh' | bash`;
+    copyText(shCmd);
+    showToast('已复制 macOS 一键部署命令到终端粘贴即可，也可点击下载 .zip 部署包');
+  } else if (os === 'linux') {
+    const shCmd = `curl -fsSL '${location.origin}/install.sh' | bash`;
+    copyText(shCmd);
+    showToast('已复制 Linux 一键部署命令到终端粘贴即可，或点击下载部署脚本');
+  }
+}
+
+setInterval(probeLocalService, 3000);
+probeLocalService();
+
+renderMemoPreview();
   renderMemoList();
 }
 
@@ -752,7 +808,52 @@ function newMemo() {
   document.getElementById('btn-memo-del').style.display = 'none';
   document.getElementById('memo-conflict-banner').style.display = 'none';
   document.getElementById('memo-status-badge').textContent = '新建草稿';
-  renderMemoPreview();
+  async function probeLocalService() {
+  const isRemote = location.hostname !== '127.0.0.1' && location.hostname !== 'localhost';
+  const banner = document.getElementById('remote-deploy-banner');
+  if (!isRemote) {
+    banner.style.display = 'none';
+    return;
+  }
+  banner.style.display = 'flex';
+  try {
+    const res = await fetch('http://127.0.0.1:8765/api/info', { mode: 'cors' });
+    if (res.ok) {
+      const localInfo = await res.json();
+      document.getElementById('remote-deploy-msg').innerHTML =
+        `✅ 检测到本机已运行 <strong>MeshNote v${esc(localInfo.app_version)}</strong>（SQLite3: ${fmtBytes(localInfo.db_size_bytes || 0)}）`;
+      document.getElementById('btn-jump-local').style.display = 'inline-flex';
+      const probeEl = document.getElementById('local-deploy-probe');
+      if (probeEl) {
+        probeEl.innerHTML = `✅ <strong>本机服务已在线</strong>（v${esc(localInfo.app_version)} · ${esc(localInfo.db_path)}），<a href="http://127.0.0.1:8765" style="color:var(--accent)">点击进入本机工作台</a>`;
+      }
+    }
+  } catch {
+    document.getElementById('btn-jump-local').style.display = 'none';
+  }
+}
+
+function oneClickDeployForVisitor() {
+  const os = detectVisitorOs();
+  switchTab('install');
+  if (os === 'windows') {
+    window.location.href = '/deploy/windows';
+    showToast('已下载 MeshNote-Deploy.cmd，运行后将自动启动本地服务并同步数据');
+  } else if (os === 'macos') {
+    const shCmd = `curl -fsSL '${location.origin}/install.sh' | bash`;
+    copyText(shCmd);
+    showToast('已复制 macOS 一键部署命令到终端粘贴即可，也可点击下载 .zip 部署包');
+  } else if (os === 'linux') {
+    const shCmd = `curl -fsSL '${location.origin}/install.sh' | bash`;
+    copyText(shCmd);
+    showToast('已复制 Linux 一键部署命令到终端粘贴即可，或点击下载部署脚本');
+  }
+}
+
+setInterval(probeLocalService, 3000);
+probeLocalService();
+
+renderMemoPreview();
   renderMemoList();
 }
 
@@ -1311,7 +1412,7 @@ function renderInstallView() {
       body: `
         <div style="display:flex;flex-direction:column;gap:10px">
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <a href="/install.cmd" style="text-decoration:none"><button class="primary">⚡ 点击下载一键安装并同步 (.cmd)</button></a>
+            <a href="/deploy/windows" style="text-decoration:none"><button class="primary">⚡ 一键部署并启动本地服务 (MeshNote-Deploy.cmd)</button></a>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             ${dlBtn('windows-x86_64', 'Windows x64 (.exe)')}
@@ -1339,7 +1440,8 @@ function renderInstallView() {
             <button class="primary sm" data-copy="${esc(shCmd)}" onclick="copyFromBtn(this)">📋 复制命令</button>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <a href="/install.sh?download=true" style="text-decoration:none"><button class="sm">⬇️ 下载安装脚本 (在终端执行 bash ~/Downloads/meshnote-join.sh)</button></a>
+            <a href="/deploy/macos.zip" style="text-decoration:none"><button class="primary sm">📦 下载 macOS 一键部署包 (.zip · 含 +x .command)</button></a>
+            <a href="/install.sh?download=true" style="text-decoration:none"><button class="sm">⬇️ 下载脚本 (bash ~/Downloads/meshnote-join.sh)</button></a>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             ${dlBtn('macos-aarch64', 'macOS Apple Silicon (M1-M4)')}
@@ -1360,7 +1462,7 @@ function renderInstallView() {
             <button class="primary sm" data-copy="${esc(shCmd)}" onclick="copyFromBtn(this)">📋 复制命令</button>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <a href="/install.sh?download=true" style="text-decoration:none"><button class="sm">⬇️ 下载安装脚本 (meshnote-join.sh)</button></a>
+            <a href="/deploy/linux" style="text-decoration:none"><button class="sm">⬇️ 下载 Linux 一键部署脚本 (meshnote-join.sh)</button></a>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             ${dlBtn('linux-x86_64', 'Linux x86_64')}
@@ -1562,6 +1664,51 @@ function connectWs() {
     setTimeout(connectWs, 1500);
   };
 }
+
+async function probeLocalService() {
+  const isRemote = location.hostname !== '127.0.0.1' && location.hostname !== 'localhost';
+  const banner = document.getElementById('remote-deploy-banner');
+  if (!isRemote) {
+    banner.style.display = 'none';
+    return;
+  }
+  banner.style.display = 'flex';
+  try {
+    const res = await fetch('http://127.0.0.1:8765/api/info', { mode: 'cors' });
+    if (res.ok) {
+      const localInfo = await res.json();
+      document.getElementById('remote-deploy-msg').innerHTML =
+        `✅ 检测到本机已运行 <strong>MeshNote v${esc(localInfo.app_version)}</strong>（SQLite3: ${fmtBytes(localInfo.db_size_bytes || 0)}）`;
+      document.getElementById('btn-jump-local').style.display = 'inline-flex';
+      const probeEl = document.getElementById('local-deploy-probe');
+      if (probeEl) {
+        probeEl.innerHTML = `✅ <strong>本机服务已在线</strong>（v${esc(localInfo.app_version)} · ${esc(localInfo.db_path)}），<a href="http://127.0.0.1:8765" style="color:var(--accent)">点击进入本机工作台</a>`;
+      }
+    }
+  } catch {
+    document.getElementById('btn-jump-local').style.display = 'none';
+  }
+}
+
+function oneClickDeployForVisitor() {
+  const os = detectVisitorOs();
+  switchTab('install');
+  if (os === 'windows') {
+    window.location.href = '/deploy/windows';
+    showToast('已下载 MeshNote-Deploy.cmd，运行后将自动启动本地服务并同步数据');
+  } else if (os === 'macos') {
+    const shCmd = `curl -fsSL '${location.origin}/install.sh' | bash`;
+    copyText(shCmd);
+    showToast('已复制 macOS 一键部署命令到终端粘贴即可，也可点击下载 .zip 部署包');
+  } else if (os === 'linux') {
+    const shCmd = `curl -fsSL '${location.origin}/install.sh' | bash`;
+    copyText(shCmd);
+    showToast('已复制 Linux 一键部署命令到终端粘贴即可，或点击下载部署脚本');
+  }
+}
+
+setInterval(probeLocalService, 3000);
+probeLocalService();
 
 renderMemoPreview();
 refreshAll().then(() => {

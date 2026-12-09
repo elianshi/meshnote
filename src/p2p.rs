@@ -397,6 +397,18 @@ impl P2pEngine {
         entry.status = "online".to_string();
         entry.last_seen_ms = now;
         entry.last_error = None;
+        let _ = self.workspace.db.upsert_peer_record(
+            &entry.node_id,
+            &entry.node_name,
+            &entry.os_name,
+            &entry.platform,
+            &entry.app_version,
+            &entry.addr,
+            entry.p2p_port,
+            entry.http_port,
+            now,
+            entry.last_sync_ms,
+        );
         drop(map);
         if is_new {
             let _ = self.workspace.events_tx.send(WorkspaceEvent::PeersUpdated);
@@ -1114,6 +1126,15 @@ impl P2pEngine {
                 return Err(e.into());
             }
         }
+        let inline = if total_size as usize <= crate::db::INLINE_BLOB_LIMIT {
+            fs::read(&target).ok()
+        } else {
+            None
+        };
+        let _ = self
+            .workspace
+            .db
+            .record_blob(expected_hash, total_size, inline.as_deref());
         Ok(())
     }
 

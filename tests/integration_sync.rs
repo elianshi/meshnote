@@ -507,6 +507,32 @@ async fn test_http_multipart_upload_diff_and_node_content() {
         .await
         .unwrap();
     assert_eq!(dl, "alpha\ngamma\n");
+
+    // Verify SQLite3 meshnote.db exists and stores change_nodes, files_current, and blob_objects
+    let db_path = dir_a.path().join(".meshnote").join("meshnote.db");
+    assert!(db_path.is_file());
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let node_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM change_nodes", [], |r| r.get(0))
+        .unwrap();
+    let file_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM files_current WHERE rel_path = 'notes/2026/spec.md'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let info_json: Value = client
+        .get(format!("{}/api/info", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(node_cnt >= 2);
+    assert_eq!(file_cnt, 1);
+    assert!(info_json["db_size_bytes"].as_u64().unwrap() > 0);
 }
 
 #[test]
@@ -661,4 +687,19 @@ async fn test_lan_auto_update_when_peer_has_higher_version() {
         .await
         .unwrap();
     assert_eq!(dl_bin.as_ref(), high_bytes.as_slice());
+
+    // Verify one-click deploy endpoints (/deploy/windows, /deploy/linux, /deploy/macos.zip)
+    let dep_win = client.get(format!("{}/deploy/windows", base_high)).send().await.unwrap();
+    assert_eq!(dep_win.status(), 200);
+    let dep_linux = client.get(format!("{}/deploy/linux", base_high)).send().await.unwrap();
+    assert_eq!(dep_linux.status(), 200);
+    let dep_mac = client
+        .get(format!("{}/deploy/macos.zip", base_high))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(dep_mac.starts_with(b"PK\x03\x04"));
 }
