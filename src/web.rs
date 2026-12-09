@@ -64,7 +64,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(allow_private_network_header))
         .with_state(state)
+}
+
+async fn allow_private_network_header(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut resp = next.run(req).await;
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("access-control-allow-private-network"),
+        HeaderValue::from_static("true"),
+    );
+    resp
 }
 
 async fn index_html() -> impl IntoResponse {
@@ -357,12 +370,22 @@ mv "$BIN.tmp" "$BIN"
 chmod +x "$BIN"
 if [ "$OS" = "macos" ]; then
   xattr -d com.apple.quarantine "$BIN" 2>/dev/null || true
+  if command -v codesign >/dev/null 2>&1; then
+    codesign -v "$BIN" >/dev/null 2>&1 || codesign -s - --force "$BIN" >/dev/null 2>&1 || true
+  fi
 fi
 
 pkill -f "$BIN" 2>/dev/null || true
-nohup "$BIN" --secret '{secret}' --peer '{peer_addr}' >/tmp/meshnote.log 2>&1 &
-sleep 1
+sleep 0.4
+nohup "$BIN" --wait-bind --secret '{secret}' --peer '{peer_addr}' >/tmp/meshnote.log 2>&1 &
+sleep 1.5
+if ! pgrep -f "$BIN" >/dev/null 2>&1; then
+  echo "[MeshNote] Service failed to start. Log:"
+  tail -n 30 /tmp/meshnote.log 2>/dev/null || true
+  exit 1
+fi
 echo "[MeshNote] Started! Syncing with {peer_addr}"
+echo "[MeshNote] SQLite3 DB: $HOME/.meshnote-workspace/.meshnote/meshnote.db"
 echo "[MeshNote] Web UI: http://127.0.0.1:8765"
 if command -v open >/dev/null 2>&1; then open "http://127.0.0.1:8765" >/dev/null 2>&1 || true; fi
 if command -v xdg-open >/dev/null 2>&1; then xdg-open "http://127.0.0.1:8765" >/dev/null 2>&1 || true; fi
@@ -472,27 +495,50 @@ async fn deploy_macos_zip(State(state): State<AppState>, headers: HeaderMap) -> 
     let peer_addr = format!("{}:{}", peer_host, p2p_port);
 
     let command_script = format!(
-        "#!/usr/bin/env bash\n\
-         set -euo pipefail\n\
-         ARCH_RAW=\"$(uname -m)\"\n\
-         case \"$ARCH_RAW\" in\n\
-           arm64|aarch64) PLAT=\"macos-aarch64\" ;;\n\
-           x86_64|amd64) PLAT=\"macos-x86_64\" ;;\n\
-           *) echo \"Unsupported Mac arch: $ARCH_RAW\"; exit 1 ;;\n\
-         esac\n\
-         INSTALL_DIR=\"$HOME/.meshnote-bin\"\n\
-         BIN=\"$INSTALL_DIR/meshnote\"\n\
-         mkdir -p \"$INSTALL_DIR\"\n\
-         echo \"[MeshNote] Downloading $PLAT from {http_base}...\"\n\
-         curl -fL \"{http_base}/api/install/download?platform=$PLAT\" -o \"$BIN.tmp\"\n\
-         mv \"$BIN.tmp\" \"$BIN\"\n\
-         chmod +x \"$BIN\"\n\
-         xattr -d com.apple.quarantine \"$BIN\" 2>/dev/null || true\n\
-         pkill -f \"$BIN\" 2>/dev/null || true\n\
-         nohup \"$BIN\" --secret '{secret}' --peer '{peer_addr}' >/tmp/meshnote.log 2>&1 &\n\
-         sleep 1\n\
-         echo \"[MeshNote] Local service started! SQLite3 DB: $HOME/.meshnote-workspace/.meshnote/meshnote.db\"\n\
-         open \"http://127.0.0.1:8765\" >/dev/null 2>&1 || true\n",
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+on_err() {{
+  echo ""
+  echo "[MeshNote] 部署失败，请检查网络连接或手动执行："
+  echo "  curl -fsSL '{http_base}/install.sh' | bash"
+  read -r -n 1 -p "按任意键退出..." || true
+}}
+trap on_err ERR
+
+ARCH_RAW="$(uname -m)"
+case "$ARCH_RAW" in
+  arm64|aarch64) PLAT="macos-aarch64" ;;
+  x86_64|amd64) PLAT="macos-x86_64" ;;
+  *) echo "Unsupported Mac arch: $ARCH_RAW"; exit 1 ;;
+esac
+
+INSTALL_DIR="$HOME/.meshnote-bin"
+BIN="$INSTALL_DIR/meshnote"
+mkdir -p "$INSTALL_DIR"
+
+echo "[MeshNote] 正在从 {http_base} 下载 $PLAT 可执行文件..."
+curl -fL "{http_base}/api/install/download?platform=$PLAT" -o "$BIN.tmp"
+mv "$BIN.tmp" "$BIN"
+chmod +x "$BIN"
+xattr -d com.apple.quarantine "$BIN" 2>/dev/null || true
+if command -v codesign >/dev/null 2>&1; then
+  codesign -v "$BIN" >/dev/null 2>&1 || codesign -s - --force "$BIN" >/dev/null 2>&1 || true
+fi
+
+pkill -f "$BIN" 2>/dev/null || true
+sleep 0.4
+nohup "$BIN" --wait-bind --secret '{secret}' --peer '{peer_addr}' >/tmp/meshnote.log 2>&1 &
+sleep 1.5
+if ! pgrep -f "$BIN" >/dev/null 2>&1; then
+  echo "[MeshNote] 本地服务启动失败，日志如下："
+  tail -n 30 /tmp/meshnote.log 2>/dev/null || true
+  exit 1
+fi
+echo "[MeshNote] 本机服务已启动！SQLite3 DB: $HOME/.meshnote-workspace/.meshnote/meshnote.db"
+echo "[MeshNote] Web UI: http://127.0.0.1:8765"
+open "http://127.0.0.1:8765" >/dev/null 2>&1 || true
+"#,
         http_base = http_base,
         secret = secret,
         peer_addr = peer_addr

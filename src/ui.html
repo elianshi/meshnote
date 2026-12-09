@@ -2023,6 +2023,8 @@ dialog.modal::backdrop {
             </div>
           </div>
 
+          <div id="visitor-deploy-guide" class="notice-banner" style="display:none"></div>
+
           <div id="install-cards-grid" class="install-grid"></div>
 
           <div class="card">
@@ -3555,7 +3557,37 @@ function renderUpdatesCard() {
   ).join('') || `<span class="muted" style="font-size:12.5px">当前节点暂未缓存可分发的二进制安装包</span>`;
 }
 
-// ---- COPY HELPER WITH BUTTON FEEDBACK ----
+// ---- COPY & DOWNLOAD HELPERS ----
+function fallbackCopyText(txt) {
+  const ta = document.createElement('textarea');
+  ta.value = txt;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.left = '-9999px';
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, txt.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+function triggerHiddenDownload(url) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = '';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 1000);
+}
+
 function copyText(txt, triggerBtn) {
   if (!txt) return;
   const markCopied = () => {
@@ -3570,8 +3602,13 @@ function copyText(txt, triggerBtn) {
       }, 1600);
     }
   };
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(txt).then(markCopied).catch(() => showToast(txt));
+  if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext) {
+    navigator.clipboard.writeText(txt).then(markCopied).catch(() => {
+      if (fallbackCopyText(txt)) markCopied();
+      else showToast(txt);
+    });
+  } else if (fallbackCopyText(txt)) {
+    markCopied();
   } else {
     showToast(txt);
   }
@@ -3695,15 +3732,17 @@ function renderInstallView() {
       highlight: visitorOs === 'macos',
       body: `
         <div style="display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <a class="btn primary" href="/deploy/macos.zip">下载 macOS 一键部署包 (MeshNote-Deploy-macOS.zip)</a>
+          </div>
           <div class="notice-banner">
-            浏览器直接下载的无后缀可执行文件在「访达」中缺少执行权限，双击会被文本编辑打开。建议复制下方命令至「<strong>终端</strong>」运行：
+            <strong>运行说明：</strong>浏览器受系统沙盒限制无法自动执行本机安装程序。推荐直接复制下方命令到 macOS「<strong>终端</strong>」回车运行（免 Gatekeeper 弹窗）；若运行下载包中的 <span class="mono">MeshNote-Deploy.command</span> 被拦截，请<strong>右键 → 打开</strong>。
           </div>
           <div class="cmd-row">
             <code class="cmd-code">${esc(shCmd)}</code>
-            <button type="button" class="primary sm" data-copy-text="${esc(shCmd)}">复制命令</button>
+            <button type="button" class="primary sm" data-copy-text="${esc(shCmd)}">复制终端命令</button>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <a class="btn sm" href="/deploy/macos.zip">下载 macOS 一键部署包 (.zip)</a>
             <a class="btn sm" href="/install.sh?download=true">下载安装脚本 (.sh)</a>
             ${dlBtn('macos-aarch64', 'Apple Silicon')}
             ${dlBtn('macos-x86_64', 'Intel x64')}
@@ -3988,17 +4027,39 @@ async function probeLocalService() {
 function oneClickDeployForVisitor() {
   const os = detectVisitorOs();
   switchTab('install');
+  const guide = document.getElementById('visitor-deploy-guide');
   if (os === 'windows') {
-    window.location.href = '/deploy/windows';
+    triggerHiddenDownload('/deploy/windows');
+    const psCmd = `irm '${location.origin}/install.ps1' | iex`;
+    copyText(psCmd);
+    if (guide) {
+      guide.style.display = 'block';
+      guide.innerHTML = '已开始下载 <strong>MeshNote-Deploy.cmd</strong>，双击运行即可在本机启动 MeshNote 服务并打开 <span class="mono">http://127.0.0.1:8765</span>。';
+    }
     showToast('已开始下载 MeshNote-Deploy.cmd，运行后将自动启动本地服务并同步数据');
   } else if (os === 'macos') {
     const shCmd = `curl -fsSL '${location.origin}/install.sh' | bash`;
     copyText(shCmd);
-    showToast('已复制 macOS 一键部署命令，也可直接下载 .zip 部署包');
-  } else if (os === 'linux') {
+    triggerHiddenDownload('/deploy/macos.zip');
+    if (guide) {
+      guide.style.display = 'block';
+      guide.innerHTML = `
+        <strong>macOS 浏览器无法静默后台运行脚本，已为你同步触发两项操作：</strong><br>
+        1. <strong>已开始下载</strong> <span class="mono">MeshNote-Deploy-macOS.zip</span>：Safari 通常会自动解压出 <span class="mono">MeshNote-Deploy.command</span>，请在「访达 → 下载」中<strong>右键 → 打开</strong>完成启动；<br>
+        2. <strong>已复制终端一键命令</strong>：打开「终端」按 <kbd>Cmd + V</kbd> 回车即可无弹窗直接安装启动：<br>
+        <code class="cmd-code" style="display:inline-block;margin-top:6px">${esc(shCmd)}</code>
+      `;
+    }
+    showToast('已开始下载 MeshNote-Deploy-macOS.zip 并复制终端部署命令');
+  } else {
     const shCmd = `curl -fsSL '${location.origin}/install.sh' | bash`;
     copyText(shCmd);
-    showToast('已复制 Linux 一键部署命令，也可直接下载部署脚本');
+    triggerHiddenDownload('/deploy/linux');
+    if (guide) {
+      guide.style.display = 'block';
+      guide.innerHTML = `已开始下载 <strong>meshnote-join.sh</strong> 并复制命令，在终端执行 <span class="mono">bash ~/Downloads/meshnote-join.sh</span> 或直接粘贴已复制命令即可完成部署。`;
+    }
+    showToast('已开始下载部署脚本并复制终端命令');
   }
 }
 

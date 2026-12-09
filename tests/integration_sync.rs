@@ -934,3 +934,42 @@ async fn test_markdown_memo_storage_mirror_and_import_export() {
     node_a.workspace.delete_memo("memo-live-1").await.unwrap();
     assert!(!mirror_path.exists());
 }
+
+#[tokio::test]
+async fn test_macos_one_click_deploy_zip_and_install_scripts() {
+    let dir_a = TempDir::new().unwrap();
+    let cfg_a = make_test_config(&dir_a, "node-deploy", "DeployNode", "windows", "room-dep", vec![]);
+    let node_a = start_node(cfg_a).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", node_a.http_port);
+    let client = reqwest::Client::new();
+
+    // Verify /deploy/macos.zip returns valid ZIP with MeshNote-Deploy.command and --wait-bind
+    let zip_resp = client
+        .get(format!("{}/deploy/macos.zip", base))
+        .header("Host", format!("192.168.110.23:{}", node_a.http_port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zip_resp.status(), 200);
+    assert_eq!(
+        zip_resp
+            .headers()
+            .get("access-control-allow-private-network")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "true"
+    );
+    let zip_bytes = zip_resp.bytes().await.unwrap();
+    assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+    let zip_str = String::from_utf8_lossy(&zip_bytes);
+    assert!(zip_str.contains("MeshNote-Deploy.command"));
+    assert!(zip_str.contains("--wait-bind"));
+    assert!(zip_str.contains("codesign"));
+    assert!(zip_str.contains("http://192.168.110.23:"));
+
+    // Verify UI embeds fixed macOS download action in oneClickDeployForVisitor
+    let html = client.get(format!("{}/", base)).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("triggerHiddenDownload('/deploy/macos.zip')"));
+    assert!(html.contains("fallbackCopyText"));
+}
