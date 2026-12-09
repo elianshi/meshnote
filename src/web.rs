@@ -60,8 +60,14 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn index_html() -> Html<&'static str> {
-    Html(include_str!("ui.html"))
+async fn index_html() -> impl IntoResponse {
+    (
+        [(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+        )],
+        Html(include_str!("ui.html")),
+    )
 }
 
 #[derive(Serialize)]
