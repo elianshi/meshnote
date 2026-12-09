@@ -1,5 +1,6 @@
+use meshnote::chain::{create_genesis_block, ChainBlock, ChainTx};
 use meshnote::config::{current_os_tag, current_platform_tag, RuntimeConfig};
-use meshnote::crypto::{cluster_id, sign_beacon, verify_beacon, SessionCipher};
+use meshnote::crypto::{cluster_id, sign_beacon, verify_beacon, NodeKeypair, SessionCipher};
 use meshnote::dag::{AuthorInfo, DagStore, ItemKind, MemoPayload};
 use meshnote::github::{infer_platform_from_asset_name, is_allowed_github_download_url};
 use meshnote::start_node;
@@ -24,14 +25,19 @@ fn make_test_config(
     fs::create_dir_all(&meta_dir).unwrap();
     fs::create_dir_all(&shared_dir).unwrap();
 
+    let kp = NodeKeypair::generate();
+
     RuntimeConfig {
         node_id: node_id.to_string(),
         node_name: node_name.to_string(),
         os_name: os_name.to_string(),
         platform: current_platform_tag(),
-        app_version: "0.2.0".to_string(),
+        app_version: "0.4.0".to_string(),
         auto_update: true,
-        github_repo: "elianshi/meshnote".to_string(),
+        github_repo: "offline/test-repo".to_string(),
+        chain_id: "main".to_string(),
+        node_pubkey: kp.pubkey_hex,
+        node_secret_hex: kp.secret_hex,
         secret: secret.to_string(),
         cluster_id: cluster_id(secret),
         data_dir,
@@ -508,12 +514,15 @@ async fn test_http_multipart_upload_diff_and_node_content() {
         .unwrap();
     assert_eq!(dl, "alpha\ngamma\n");
 
-    // Verify SQLite3 meshnote.db exists and stores change_nodes, files_current, and blob_objects
+    // Verify SQLite3 meshnote.db exists and stores chain_blocks, chain_txs, and files_current
     let db_path = dir_a.path().join(".meshnote").join("meshnote.db");
     assert!(db_path.is_file());
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let node_cnt: i64 = conn
-        .query_row("SELECT COUNT(*) FROM change_nodes", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM chain_txs", [], |r| r.get(0))
+        .unwrap();
+    let block_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chain_blocks WHERE is_canonical = 1", [], |r| r.get(0))
         .unwrap();
     let file_cnt: i64 = conn
         .query_row(
@@ -531,6 +540,7 @@ async fn test_http_multipart_upload_diff_and_node_content() {
         .await
         .unwrap();
     assert!(node_cnt >= 2);
+    assert!(block_cnt >= 3); // Genesis #0 + Upload #1 + Edit #2
     assert_eq!(file_cnt, 1);
     assert!(info_json["db_size_bytes"].as_u64().unwrap() > 0);
 }
@@ -702,4 +712,107 @@ async fn test_lan_auto_update_when_peer_has_higher_version() {
         .await
         .unwrap();
     assert!(dep_mac.starts_with(b"PK\x03\x04"));
+}
+
+#[tokio::test]
+async fn test_public_chain_signatures_fork_reanchor_and_chain_rollback() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let cfg_a = make_test_config(&dir_a, "chain-a", "LinuxNode", "linux", "chain-room", vec![]);
+    let cfg_b = make_test_config(&dir_b, "chain-b", "MacNode", "macos", "chain-room", vec![]);
+
+    let node_a = start_node(cfg_a).await.unwrap();
+    let node_b = start_node(cfg_b).await.unwrap();
+    let addr_a = format!("127.0.0.1:{}", node_a.p2p_port);
+
+    // 1. Node A creates Block #1 (Memo 1) and syncs to B
+    node_a
+        .workspace
+        .save_memo(None, "Chain Memo".into(), "genesis state".into(), vec![], false)
+        .await
+        .unwrap();
+    node_b.p2p.sync_with_addr(&addr_a, "manual").await.unwrap();
+
+    let ov_a1 = node_a.workspace.chain_overview().await;
+    let ov_b1 = node_b.workspace.chain_overview().await;
+    assert_eq!(ov_a1.height, 1);
+    assert_eq!(ov_b1.height, 1);
+    assert_eq!(ov_a1.head_block_hash, ov_b1.head_block_hash);
+    assert!(ov_a1.verified_ok);
+
+    // 2. Concurrent fork: Node A adds file_a.txt at height #2, Node B adds memo_b at height #2
+    node_a
+        .workspace
+        .save_uploaded_file("file_a.txt", b"from node a")
+        .await
+        .unwrap();
+    node_b
+        .workspace
+        .save_memo(None, "Branch Memo B".into(), "from node b".into(), vec![], false)
+        .await
+        .unwrap();
+
+    // Sync -> non-conflicting fork tx must auto-reanchor onto canonical chain with zero data loss!
+    node_b.p2p.sync_with_addr(&addr_a, "manual").await.unwrap();
+    node_a
+        .p2p
+        .sync_with_addr(&format!("127.0.0.1:{}", node_b.p2p_port), "manual")
+        .await
+        .unwrap();
+
+    let ov_a2 = node_a.workspace.chain_overview().await;
+    let ov_b2 = node_b.workspace.chain_overview().await;
+    assert!(ov_a2.verified_ok);
+    assert!(ov_b2.verified_ok);
+    assert_eq!(ov_a2.state_root, ov_b2.state_root);
+    assert_eq!(ov_a2.head_block_hash, ov_b2.head_block_hash);
+    assert_eq!(ov_a2.associated_memos, 2);
+    assert_eq!(ov_a2.associated_files, 1);
+    assert!(dir_b.path().join("shared").join("file_a.txt").is_file());
+
+    // 3. Tamper rejection: altering a block breaks verify_self()
+    let blocks = node_a.workspace.list_blocks(10).await;
+    let mut head_blk = ChainBlock {
+        block_hash: blocks[0].block_hash.clone(),
+        chain_id: blocks[0].chain_id.clone(),
+        height: blocks[0].height,
+        prev_hash: blocks[0].prev_hash.clone(),
+        timestamp_ms: blocks[0].timestamp_ms,
+        state_root: blocks[0].state_root.clone(),
+        tx_root: blocks[0].tx_root.clone(),
+        txs: blocks[0].txs.clone(),
+        proposer_id: blocks[0].proposer_id.clone(),
+        proposer_name: blocks[0].proposer_name.clone(),
+        proposer_os: blocks[0].proposer_os.clone(),
+        proposer_pubkey: blocks[0].proposer_pubkey.clone(),
+        signature: blocks[0].signature.clone(),
+    };
+    assert!(head_blk.verify_self());
+    head_blk.timestamp_ms += 1;
+    assert!(!head_blk.verify_self());
+
+    // 4. Whole-chain rollback back to Block #1 removes file_a.txt & Branch Memo B in active state while keeping history
+    let block_1_hash = blocks.iter().find(|b| b.height == 1).unwrap().block_hash.clone();
+    let client = reqwest::Client::new();
+    let base_a = format!("http://127.0.0.1:{}", node_a.http_port);
+    let rb_res: Value = client
+        .post(format!("{}/api/chain/rollback", base_a))
+        .json(&serde_json::json!({ "target_block_hash": block_1_hash }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rb_res["ok"], true);
+    let ov_after = node_a.workspace.chain_overview().await;
+    assert_eq!(ov_after.associated_memos, 1);
+    assert_eq!(ov_after.associated_files, 0);
+    assert!(!dir_a.path().join("shared").join("file_a.txt").exists());
+    assert!(ov_after.verified_ok);
+
+    // Silence unused imports if any
+    let _g = create_genesis_block("main");
+    let _: Option<ChainTx> = None;
 }

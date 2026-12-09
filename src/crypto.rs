@@ -3,6 +3,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit as AeadKeyInit},
     ChaCha20Poly1305, Nonce,
 };
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -177,4 +178,65 @@ impl SessionCipher {
             .decrypt(&nonce, ciphertext)
             .map_err(|_| anyhow!("AEAD decryption failed"))
     }
+}
+
+#[derive(Clone)]
+pub struct NodeKeypair {
+    signing_key: SigningKey,
+    pub pubkey_hex: String,
+    pub secret_hex: String,
+}
+
+impl NodeKeypair {
+    pub fn generate() -> Self {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut seed);
+        Self::from_secret_bytes(&seed)
+    }
+
+    pub fn from_secret_bytes(seed: &[u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(seed);
+        let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let secret_hex = hex::encode(seed);
+        Self {
+            signing_key,
+            pubkey_hex,
+            secret_hex,
+        }
+    }
+
+    pub fn from_secret_hex(hex_str: &str) -> Result<Self> {
+        let bytes = hex::decode(hex_str.trim())?;
+        if bytes.len() != 32 {
+            return Err(anyhow!("invalid ed25519 secret key length"));
+        }
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&bytes);
+        Ok(Self::from_secret_bytes(&seed))
+    }
+
+    pub fn sign_hex(&self, message: &[u8]) -> String {
+        let sig: Signature = self.signing_key.sign(message);
+        hex::encode(sig.to_bytes())
+    }
+}
+
+pub fn verify_ed25519_hex(pubkey_hex: &str, message: &[u8], sig_hex: &str) -> bool {
+    let Ok(pk_bytes) = hex::decode(pubkey_hex.trim()) else {
+        return false;
+    };
+    let Ok(sig_bytes) = hex::decode(sig_hex.trim()) else {
+        return false;
+    };
+    let Ok(pk_arr): std::result::Result<[u8; 32], _> = pk_bytes.try_into() else {
+        return false;
+    };
+    let Ok(sig_arr): std::result::Result<[u8; 64], _> = sig_bytes.try_into() else {
+        return false;
+    };
+    let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(&sig_arr);
+    verifying_key.verify(message, &sig).is_ok()
 }

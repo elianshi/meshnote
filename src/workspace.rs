@@ -1,5 +1,6 @@
+use crate::chain::{BlockView, ChainBlock, ChainOverview, ChainStore};
 use crate::config::RuntimeConfig;
-use crate::crypto::sha256_hex;
+use crate::crypto::{sha256_hex, NodeKeypair};
 use crate::dag::{
     AuthorInfo, ChangeAction, ChangeNode, DagStore, DiffResult, FileView, ItemDagView, ItemKind,
     MemoPayload, MemoView,
@@ -8,6 +9,7 @@ use crate::db::SqliteStore;
 use anyhow::{anyhow, Result};
 use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
@@ -40,10 +42,12 @@ pub enum WorkspaceEvent {
 pub struct WorkspaceManager {
     pub config: RuntimeConfig,
     pub author: AuthorInfo,
+    pub keypair: NodeKeypair,
     pub dag: Arc<RwLock<DagStore>>,
+    pub chain: Arc<RwLock<ChainStore>>,
     pub db: Arc<SqliteStore>,
     pub events_tx: broadcast::Sender<WorkspaceEvent>,
-    /// Trigger channel to wake the P2P sync engine immediately after local commits
+    /// Trigger channel to wake the P2P sync engine immediately after local block seals
     pub local_commit_tx: broadcast::Sender<String>,
     echo_guard: Arc<Mutex<HashMap<String, (Option<String>, Instant)>>>,
 }
@@ -68,13 +72,20 @@ impl WorkspaceManager {
             node_name: config.node_name.clone(),
             os_name: config.os_name.clone(),
         };
+        let keypair = NodeKeypair::from_secret_hex(&config.node_secret_hex)
+            .unwrap_or_else(|_| NodeKeypair::generate());
+
+        let chain = ChainStore::open(&config.chain_id, keypair.clone(), author.clone(), &dag)?;
+
         let (events_tx, _) = broadcast::channel(256);
         let (local_commit_tx, _) = broadcast::channel(256);
 
         let mgr = Arc::new(Self {
             config,
             author,
+            keypair,
             dag: Arc::new(RwLock::new(dag)),
+            chain: Arc::new(RwLock::new(chain)),
             db,
             events_tx,
             local_commit_tx,
@@ -138,11 +149,11 @@ impl WorkspaceManager {
     pub async fn apply_file_tip_to_disk(&self, rel_path: &str) -> Result<()> {
         let item_key = format!("file:{}", rel_path);
         let (blob_hash_opt, deleted) = {
-            let dag = self.dag.read().await;
-            let Some(active) = dag.active_node_for_item(&item_key) else {
+            let chain = self.chain.read().await;
+            let Some(res) = chain.active_blob_for_item(&item_key) else {
                 return Ok(());
             };
-            (active.blob_hash.clone(), active.blob_hash.is_none())
+            res
         };
 
         let target = self.shared_file_abs(rel_path)?;
@@ -163,7 +174,6 @@ impl WorkspaceManager {
             return Ok(());
         };
 
-        // Skip disk write if already identical
         if target.is_file() {
             if let Ok(existing_hash) = hash_file_streaming(&target) {
                 if existing_hash == blob_hash {
@@ -192,7 +202,6 @@ impl WorkspaceManager {
         let tmp = parent.join(format!(".meshnote-tmp-{}", Uuid::new_v4()));
         fs::copy(&blob_src, &tmp)?;
         if let Err(e) = fs::rename(&tmp, &target) {
-            // Windows may require removing existing target or retry if locked briefly
             let _ = fs::remove_file(&target);
             if let Err(e2) = fs::rename(&tmp, &target) {
                 let _ = fs::remove_file(&tmp);
@@ -232,30 +241,24 @@ impl WorkspaceManager {
         let mut mat = self.load_materialized();
         let mut committed_keys = Vec::new();
 
-        // 1. Check files currently on disk against DAG
         for (rel_path, abs_path) in &disk_files {
-            if let Ok((hash, size)) = self.commit_file_from_path_if_changed(rel_path, abs_path).await {
+            if let Ok((Some(item_key), _)) =
+                self.commit_file_from_path_if_changed(rel_path, abs_path).await
+            {
                 mat.insert(rel_path.clone());
-                if let Some(node_id) = hash {
-                    committed_keys.push(node_id);
-                }
-                let _ = size;
+                committed_keys.push(item_key);
             }
         }
 
-        // 2. Check DAG active files not on disk
-        let dag_files = {
-            let dag = self.dag.read().await;
-            dag.list_files()
-        };
-        for fv in dag_files {
+        let chain_files = self.list_files().await;
+        for fv in chain_files {
             if fv.deleted || disk_files.contains_key(&fv.rel_path) {
                 continue;
             }
             if mat.contains(&fv.rel_path) {
-                // Previously materialized -> user deleted while offline
-                let mut dag = self.dag.write().await;
-                let node = dag.commit_local_change(
+                let dag = self.dag.read().await;
+                let mut chain = self.chain.write().await;
+                let (_blk, node) = chain.commit_item_change(
                     &fv.item_key,
                     ItemKind::File,
                     Some(ChangeAction::Delete),
@@ -263,13 +266,12 @@ impl WorkspaceManager {
                     0,
                     Some(fv.rel_path.clone()),
                     None,
-                    None,
-                    &self.author,
+                    Vec::new(),
+                    &dag,
                 )?;
                 mat.remove(&fv.rel_path);
                 committed_keys.push(node.item_key);
             } else {
-                // Not yet materialized -> restore onto disk
                 drop(mat);
                 let _ = self.apply_file_tip_to_disk(&fv.rel_path).await;
                 mat = self.load_materialized();
@@ -301,12 +303,10 @@ impl WorkspaceManager {
         let item_key = format!("file:{}", rel_path);
 
         let needs_commit = {
-            let dag = self.dag.read().await;
-            match dag.active_node_for_item(&item_key) {
-                Some(active) => {
-                    active.blob_hash.as_deref() != Some(disk_hash.as_str())
-                }
-                None => true,
+            let chain = self.chain.read().await;
+            match chain.active_blob_for_item(&item_key) {
+                Some((Some(h), false)) => h != disk_hash,
+                _ => true,
             }
         };
 
@@ -314,9 +314,10 @@ impl WorkspaceManager {
             return Ok((None, 0));
         }
 
-        let mut dag = self.dag.write().await;
+        let dag = self.dag.write().await;
         let (blob_hash, size) = dag.write_blob_from_file(abs_path)?;
-        let node = dag.commit_local_change(
+        let mut chain = self.chain.write().await;
+        let (_blk, node) = chain.commit_item_change(
             &item_key,
             ItemKind::File,
             None,
@@ -324,8 +325,8 @@ impl WorkspaceManager {
             size,
             Some(rel_path.to_string()),
             None,
-            None,
-            &self.author,
+            Vec::new(),
+            &dag,
         )?;
         Ok((Some(node.item_key), size))
     }
@@ -364,14 +365,13 @@ impl WorkspaceManager {
                 }
                 let item_key = format!("file:{}", clean);
                 let should_delete = {
-                    let dag = self.dag.read().await;
-                    dag.active_node_for_item(&item_key)
-                        .map(|n| n.blob_hash.is_some())
-                        .unwrap_or(false)
+                    let chain = self.chain.read().await;
+                    matches!(chain.active_blob_for_item(&item_key), Some((Some(_), false)))
                 };
                 if should_delete {
-                    let mut dag = self.dag.write().await;
-                    if let Ok(node) = dag.commit_local_change(
+                    let dag = self.dag.read().await;
+                    let mut chain = self.chain.write().await;
+                    if let Ok((_blk, node)) = chain.commit_item_change(
                         &item_key,
                         ItemKind::File,
                         Some(ChangeAction::Delete),
@@ -379,8 +379,8 @@ impl WorkspaceManager {
                         0,
                         Some(clean.clone()),
                         None,
-                        None,
-                        &self.author,
+                        Vec::new(),
+                        &dag,
                     ) {
                         let mut mat = self.load_materialized();
                         mat.remove(&clean);
@@ -430,7 +430,6 @@ impl WorkspaceManager {
                         None => break,
                     }
                 }
-                // Debounce burst file events (e.g. editor atomic save, OS Explorer copy)
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 while let Ok(p) = rx.try_recv() {
                     pending.push(p);
@@ -440,7 +439,6 @@ impl WorkspaceManager {
             }
         });
 
-        // Periodic lightweight fallback scan every 15s for edge cases (nested dir move/rename)
         let mgr_scan = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -488,9 +486,10 @@ impl WorkspaceManager {
         let size = bytes.len() as u64;
 
         let (node, memo_view) = {
-            let mut dag = self.dag.write().await;
+            let dag = self.dag.write().await;
             let blob_hash = dag.write_blob_bytes(&bytes)?;
-            let node = dag.commit_local_change(
+            let mut chain = self.chain.write().await;
+            let (_blk, node) = chain.commit_item_change(
                 &item_key,
                 ItemKind::Memo,
                 None,
@@ -498,14 +497,14 @@ impl WorkspaceManager {
                 size,
                 Some(payload.title.clone()),
                 None,
-                None,
-                &self.author,
+                Vec::new(),
+                &dag,
             )?;
-            let view = dag
-                .list_memos()
+            let view = chain
+                .list_memos(&dag)
                 .into_iter()
                 .find(|m| m.id == memo_id)
-                .ok_or_else(|| anyhow!("saved memo missing from index"))?;
+                .ok_or_else(|| anyhow!("saved memo missing from chain state"))?;
             (node, view)
         };
 
@@ -521,11 +520,14 @@ impl WorkspaceManager {
     pub async fn delete_memo(&self, memo_id: &str) -> Result<ChangeNode> {
         let item_key = format!("memo:{}", memo_id);
         let node = {
-            let mut dag = self.dag.write().await;
-            let title = dag
-                .active_node_for_item(&item_key)
-                .and_then(|n| n.title.clone());
-            dag.commit_local_change(
+            let dag = self.dag.read().await;
+            let mut chain = self.chain.write().await;
+            let title = chain
+                .list_memos(&dag)
+                .into_iter()
+                .find(|m| m.id == memo_id)
+                .map(|m| m.title);
+            let (_blk, node) = chain.commit_item_change(
                 &item_key,
                 ItemKind::Memo,
                 Some(ChangeAction::Delete),
@@ -533,9 +535,10 @@ impl WorkspaceManager {
                 0,
                 title,
                 None,
-                None,
-                &self.author,
-            )?
+                Vec::new(),
+                &dag,
+            )?;
+            node
         };
         let _ = self.local_commit_tx.send(item_key.clone());
         let _ = self.events_tx.send(WorkspaceEvent::WorkspaceUpdated {
@@ -556,10 +559,11 @@ impl WorkspaceManager {
 
         let blob_hash = sha256_hex(bytes);
         let node = {
-            let mut dag = self.dag.write().await;
+            let dag = self.dag.write().await;
             let written_hash = dag.write_blob_bytes(bytes)?;
             debug_assert_eq!(written_hash, blob_hash);
-            dag.commit_local_change(
+            let mut chain = self.chain.write().await;
+            let (_blk, node) = chain.commit_item_change(
                 &item_key,
                 ItemKind::File,
                 None,
@@ -567,9 +571,10 @@ impl WorkspaceManager {
                 size,
                 Some(clean.clone()),
                 None,
-                None,
-                &self.author,
-            )?
+                Vec::new(),
+                &dag,
+            )?;
+            node
         };
 
         self.apply_file_tip_to_disk(&clean).await?;
@@ -587,8 +592,9 @@ impl WorkspaceManager {
             .ok_or_else(|| anyhow!("invalid file path: {}", rel_path))?;
         let item_key = format!("file:{}", clean);
         let node = {
-            let mut dag = self.dag.write().await;
-            dag.commit_local_change(
+            let dag = self.dag.read().await;
+            let mut chain = self.chain.write().await;
+            let (_blk, node) = chain.commit_item_change(
                 &item_key,
                 ItemKind::File,
                 Some(ChangeAction::Delete),
@@ -596,9 +602,10 @@ impl WorkspaceManager {
                 0,
                 Some(clean.clone()),
                 None,
-                None,
-                &self.author,
-            )?
+                Vec::new(),
+                &dag,
+            )?;
+            node
         };
 
         self.apply_file_tip_to_disk(&clean).await?;
@@ -611,7 +618,7 @@ impl WorkspaceManager {
         Ok(node)
     }
 
-    // ---- Rollback & Conflict Resolution ----
+    // ---- Rollback, Conflict Resolution & Chain Operations ----
 
     pub async fn rollback_item(
         &self,
@@ -619,8 +626,9 @@ impl WorkspaceManager {
         target_node_id: &str,
     ) -> Result<ChangeNode> {
         let node = {
-            let mut dag = self.dag.write().await;
-            dag.rollback_to_node(item_key, target_node_id, &self.author)?
+            let dag = self.dag.read().await;
+            let mut chain = self.chain.write().await;
+            chain.rollback_item(item_key, target_node_id, &dag)?
         };
 
         if let Some(rel_path) = item_key.strip_prefix("file:") {
@@ -636,6 +644,28 @@ impl WorkspaceManager {
         Ok(node)
     }
 
+    pub async fn rollback_chain_to_block(&self, target_block_hash: &str) -> Result<ChainBlock> {
+        let (block, changed_files) = {
+            let dag = self.dag.read().await;
+            let mut chain = self.chain.write().await;
+            chain.rollback_chain_to_block(target_block_hash, &dag)?
+        };
+
+        for rel in changed_files {
+            if let Err(e) = self.apply_file_tip_to_disk(&rel).await {
+                tracing::warn!("Failed applying file {} during chain rollback: {}", rel, e);
+            }
+        }
+
+        let _ = self.local_commit_tx.send(block.block_hash.clone());
+        let _ = self.events_tx.send(WorkspaceEvent::WorkspaceUpdated {
+            reason: "chain_rollback".into(),
+            item_key: None,
+            conflicted: false,
+        });
+        Ok(block)
+    }
+
     pub async fn resolve_item_conflict(
         &self,
         item_key: &str,
@@ -644,14 +674,14 @@ impl WorkspaceManager {
     ) -> Result<ChangeNode> {
         if keep_other_as_copy {
             let unchosen_branches: Vec<ChangeNode> = {
-                let dag = self.dag.read().await;
-                let head = dag
-                    .get_item_head(item_key)
+                let chain = self.chain.read().await;
+                let item_dag = chain
+                    .get_item_dag(item_key)
                     .ok_or_else(|| anyhow!("item not found"))?;
-                head.tips
-                    .iter()
-                    .filter(|t| *t != chosen_node_id)
-                    .filter_map(|t| dag.get_node(t).cloned())
+                item_dag
+                    .branch_tips
+                    .into_iter()
+                    .filter(|t| t.id != chosen_node_id)
                     .collect()
             };
 
@@ -698,8 +728,9 @@ impl WorkspaceManager {
         }
 
         let node = {
-            let mut dag = self.dag.write().await;
-            dag.resolve_conflict(item_key, chosen_node_id, &self.author)?
+            let dag = self.dag.read().await;
+            let mut chain = self.chain.write().await;
+            chain.resolve_item_conflict(item_key, chosen_node_id, &dag)?
         };
 
         if let Some(rel_path) = item_key.strip_prefix("file:") {
@@ -715,80 +746,78 @@ impl WorkspaceManager {
         Ok(node)
     }
 
-    pub async fn ingest_remote_nodes_batch(&self, mut nodes: Vec<ChangeNode>) -> Result<usize> {
-        // Topological / seq order so parents are ingested before children
-        nodes.sort_by(|a, b| {
-            a.seq
-                .cmp(&b.seq)
-                .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
-        });
+    pub async fn ingest_remote_blocks_batch(&self, blocks: Vec<ChainBlock>) -> Result<usize> {
+        let outcome = {
+            let dag = self.dag.read().await;
+            let mut chain = self.chain.write().await;
+            chain.ingest_remote_blocks(blocks, &dag)?
+        };
 
-        let mut new_count = 0usize;
-        let mut changed_files: HashSet<String> = HashSet::new();
-        let mut any_conflict = false;
-        let mut last_item: Option<String> = None;
-
-        {
-            let mut dag = self.dag.write().await;
-            for node in nodes {
-                match dag.ingest_remote_node(node) {
-                    Ok(outcome) => {
-                        if outcome.is_new {
-                            new_count += 1;
-                            last_item = Some(outcome.item_key.clone());
-                            if outcome.conflicted {
-                                any_conflict = true;
-                            }
-                            if outcome.active_tip_changed {
-                                if let Some(rel) = outcome.item_key.strip_prefix("file:") {
-                                    changed_files.insert(rel.to_string());
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed ingesting remote node: {}", e);
-                    }
-                }
-            }
-        }
-
-        for rel in changed_files {
+        for rel in outcome.changed_files {
             if let Err(e) = self.apply_file_tip_to_disk(&rel).await {
                 tracing::warn!("Failed applying synced file {}: {}", rel, e);
             }
         }
 
-        if new_count > 0 {
+        if outcome.new_blocks > 0 {
             let _ = self.events_tx.send(WorkspaceEvent::WorkspaceUpdated {
-                reason: "remote_sync".into(),
-                item_key: last_item,
-                conflicted: any_conflict,
+                reason: "remote_chain_sync".into(),
+                item_key: None,
+                conflicted: outcome.any_conflict,
             });
         }
-        Ok(new_count)
+        Ok(outcome.new_blocks)
     }
 
     // ---- Queries ----
 
     pub async fn list_memos(&self) -> Vec<MemoView> {
-        self.dag.read().await.list_memos()
+        let dag = self.dag.read().await;
+        let chain = self.chain.read().await;
+        chain.list_memos(&dag)
     }
 
     pub async fn list_files(&self) -> Vec<FileView> {
-        self.dag.read().await.list_files()
+        let dag = self.dag.read().await;
+        let chain = self.chain.read().await;
+        chain.list_files(&dag)
     }
 
     pub async fn list_nodes(&self, item_key: Option<&str>, limit: usize) -> Vec<ChangeNode> {
-        self.dag.read().await.list_nodes(item_key, limit)
+        self.chain.read().await.list_nodes(item_key, limit)
     }
 
     pub async fn get_item_dag(&self, item_key: &str) -> Option<ItemDagView> {
-        self.dag.read().await.get_item_dag(item_key)
+        self.chain.read().await.get_item_dag(item_key)
+    }
+
+    pub async fn get_node_view(&self, tx_hash: &str) -> Option<ChangeNode> {
+        self.chain.read().await.get_node_view(tx_hash)
     }
 
     pub async fn diff_nodes(&self, a: &str, b: &str) -> Result<DiffResult> {
-        self.dag.read().await.diff_nodes(a, b)
+        let dag = self.dag.read().await;
+        let chain = self.chain.read().await;
+        chain.diff_txs(&dag, a, b)
+    }
+
+    pub async fn chain_overview(&self) -> ChainOverview {
+        let dag = self.dag.read().await;
+        let chain = self.chain.read().await;
+        chain.overview(&dag)
+    }
+
+    pub async fn list_blocks(&self, limit: usize) -> Vec<BlockView> {
+        self.chain.read().await.list_blocks(limit)
+    }
+
+    pub async fn get_block(&self, hash: &str) -> Option<BlockView> {
+        self.chain
+            .read()
+            .await
+            .list_blocks(0)
+            .into_iter()
+            .find(|b| b.block_hash == hash)
     }
 }
 
@@ -805,8 +834,6 @@ pub fn hash_file_streaming(path: &Path) -> Result<String> {
     }
     Ok(hex::encode(hasher.finalize()))
 }
-
-use sha2::Digest;
 
 pub fn path_to_clean_posix(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();

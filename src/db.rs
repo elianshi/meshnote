@@ -131,8 +131,211 @@ impl SqliteStore {
                 http_port INTEGER NOT NULL,
                 last_seen_ms INTEGER NOT NULL,
                 last_sync_ms INTEGER
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_chains (
+                chain_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                genesis_hash TEXT NOT NULL,
+                head_hash TEXT NOT NULL,
+                height INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chain_blocks (
+                block_hash TEXT PRIMARY KEY,
+                chain_id TEXT NOT NULL,
+                height INTEGER NOT NULL,
+                prev_hash TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                state_root TEXT NOT NULL,
+                tx_root TEXT NOT NULL,
+                proposer_id TEXT NOT NULL,
+                proposer_name TEXT NOT NULL,
+                proposer_os TEXT NOT NULL,
+                proposer_pubkey TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                block_json TEXT NOT NULL,
+                is_canonical INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_chain_blocks_chain_height
+                ON chain_blocks(chain_id, height DESC, is_canonical DESC);
+
+            CREATE TABLE IF NOT EXISTS chain_txs (
+                tx_hash TEXT NOT NULL,
+                chain_id TEXT NOT NULL,
+                block_hash TEXT NOT NULL,
+                block_height INTEGER NOT NULL,
+                tx_index INTEGER NOT NULL,
+                item_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                action TEXT NOT NULL,
+                base_tx_hash TEXT,
+                blob_hash TEXT,
+                size INTEGER NOT NULL,
+                title TEXT,
+                summary TEXT NOT NULL,
+                author_node_id TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                author_os TEXT NOT NULL,
+                author_pubkey TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                signature TEXT NOT NULL,
+                is_canonical INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (tx_hash, block_hash)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chain_txs_item
+                ON chain_txs(chain_id, item_key, block_height DESC);",
         )?;
+        Ok(())
+    }
+
+    pub fn insert_chain_block_json(
+        &self,
+        block_hash: &str,
+        chain_id: &str,
+        height: u64,
+        prev_hash: &str,
+        timestamp_ms: i64,
+        state_root: &str,
+        tx_root: &str,
+        proposer_id: &str,
+        proposer_name: &str,
+        proposer_os: &str,
+        proposer_pubkey: &str,
+        signature: &str,
+        block_json: &str,
+        is_canonical: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO chain_blocks (
+                block_hash, chain_id, height, prev_hash, timestamp_ms, state_root, tx_root,
+                proposer_id, proposer_name, proposer_os, proposer_pubkey, signature, block_json, is_canonical
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                block_hash,
+                chain_id,
+                height as i64,
+                prev_hash,
+                timestamp_ms,
+                state_root,
+                tx_root,
+                proposer_id,
+                proposer_name,
+                proposer_os,
+                proposer_pubkey,
+                signature,
+                block_json,
+                is_canonical as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_all_chain_blocks_json(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT block_json FROM chain_blocks ORDER BY height ASC, timestamp_ms ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn sync_chain_canonical_state(
+        &self,
+        chain_id: &str,
+        title: &str,
+        genesis_hash: &str,
+        head_hash: &str,
+        height: u64,
+        canonical_hashes: &HashSet<String>,
+        canonical_txs: &[(usize, &str, u64, &ChangeNode, Option<&str>, &str, &str)],
+    ) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO sync_chains (chain_id, title, genesis_hash, head_hash, height, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(chain_id) DO UPDATE SET
+                head_hash = excluded.head_hash,
+                height = excluded.height",
+            params![chain_id, title, genesis_hash, head_hash, height as i64, now],
+        )?;
+        tx.execute(
+            "UPDATE chain_blocks SET is_canonical = 0 WHERE chain_id = ?1",
+            params![chain_id],
+        )?;
+        for bh in canonical_hashes {
+            tx.execute(
+                "UPDATE chain_blocks SET is_canonical = 1 WHERE block_hash = ?1",
+                params![bh],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM chain_txs WHERE chain_id = ?1",
+            params![chain_id],
+        )?;
+        for (idx, bhash, bheight, node, base_tx, pubkey, sig) in canonical_txs {
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_txs (
+                    tx_hash, chain_id, block_hash, block_height, tx_index, item_key, kind, action,
+                    base_tx_hash, blob_hash, size, title, summary, author_node_id, author_name,
+                    author_os, author_pubkey, timestamp_ms, signature, is_canonical
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 1)",
+                params![
+                    node.id,
+                    chain_id,
+                    bhash,
+                    *bheight as i64,
+                    *idx as i64,
+                    node.item_key,
+                    kind_to_str(node.kind),
+                    action_to_str(node.action),
+                    base_tx,
+                    node.blob_hash,
+                    node.size as i64,
+                    node.title,
+                    node.summary,
+                    node.author_node_id,
+                    node.author_name,
+                    node.author_os,
+                    pubkey,
+                    node.timestamp_ms,
+                    sig
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_sync_chains(&self) -> Vec<(String, String, String, String, u64)> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT chain_id, title, genesis_hash, head_hash, height FROM sync_chains ORDER BY created_at_ms ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                let h: i64 = r.get(4)?;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, h.max(0) as u64))
+            }) {
+                for row in rows.flatten() {
+                    out.push(row);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn clear_item_projections(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("DELETE FROM memos_current; DELETE FROM files_current;")?;
         Ok(())
     }
 

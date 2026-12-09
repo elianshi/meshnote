@@ -1513,7 +1513,7 @@ dialog.modal::backdrop {
       <button type="button" class="nav-item" data-tab="nodes" onclick="switchTab('nodes')">
         <span class="nav-item-left">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
-          <span>变更历史</span>
+          <span>同步链</span>
         </span>
         <span id="cnt-nodes" class="nav-count">0</span>
       </button>
@@ -1581,6 +1581,14 @@ dialog.modal::backdrop {
       <div class="popover-row">
         <span class="popover-label">本地存储</span>
         <span id="pop-db-size" class="popover-val mono" title="SQLite3 数据库">SQLite3 · -</span>
+      </div>
+      <div class="popover-row">
+        <span class="popover-label">同步链高度</span>
+        <span id="pop-chain-height" class="popover-val mono">-</span>
+      </div>
+      <div class="popover-row">
+        <span class="popover-label">节点公钥</span>
+        <span id="pop-pubkey" class="popover-val mono">-</span>
       </div>
       <div class="popover-row">
         <span class="popover-label">P2P 端口</span>
@@ -1769,33 +1777,46 @@ dialog.modal::backdrop {
       </div>
     </section>
 
-    <!-- NODES / HISTORY VIEW -->
-    <section id="tab-nodes" class="view" aria-label="变更历史">
+    <!-- SYNC CHAIN / HISTORY VIEW -->
+    <section id="tab-nodes" class="view" aria-label="同步链">
       <div class="scroll-view">
         <div class="page-container">
           <div class="page-header">
             <div>
-              <h1 class="page-title">变更历史</h1>
-              <p class="page-desc">所有备忘录与文件的不可变节点记录，支持查看分支图、行级差异对比与任意版本回滚。</p>
+              <h1 class="page-title">公有同步链</h1>
+              <p class="page-desc">整条链以不可篡改区块串联全部备忘录与共享文件变更，每笔交易与区块均附带节点 Ed25519 签名与状态根校验。</p>
+            </div>
+            <div class="segmented" role="group" aria-label="同步链视图切换">
+              <button type="button" data-chain-mode="blocks" class="active" onclick="setChainViewMode('blocks')">区块主链</button>
+              <button type="button" data-chain-mode="txs" onclick="setChainViewMode('txs')">交易明细</button>
             </div>
           </div>
 
           <div class="card">
-            <div class="card-header">
-              <div class="segmented" role="group" aria-label="节点筛选">
-                <button type="button" data-node-filter="all" class="active" onclick="setNodeFilter('all')">全部</button>
-                <button type="button" data-node-filter="memo" onclick="setNodeFilter('memo')">备忘录</button>
-                <button type="button" data-node-filter="file" onclick="setNodeFilter('file')">共享文件</button>
-                <button type="button" data-node-filter="conflicts" onclick="setNodeFilter('conflicts')">存在冲突</button>
-              </div>
-              <div class="search-wrap" style="max-width:280px">
-                <svg class="icon icon-sm search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                <input id="node-search" type="search" placeholder="搜索文件名、标题、作者或哈希..." oninput="renderNodes()" />
-              </div>
+            <div class="card-body" id="chain-overview-card" style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between">
+              <div class="muted">正在加载同步链状态...</div>
             </div>
           </div>
 
-          <div id="nodes-list" style="display:flex;flex-direction:column;gap:8px"></div>
+          <div id="chain-blocks-wrap" style="display:flex;flex-direction:column;gap:10px"></div>
+
+          <div id="chain-txs-wrap" style="display:none;flex-direction:column;gap:10px">
+            <div class="card">
+              <div class="card-header">
+                <div class="segmented" role="group" aria-label="节点筛选">
+                  <button type="button" data-node-filter="all" class="active" onclick="setNodeFilter('all')">全部</button>
+                  <button type="button" data-node-filter="memo" onclick="setNodeFilter('memo')">备忘录</button>
+                  <button type="button" data-node-filter="file" onclick="setNodeFilter('file')">共享文件</button>
+                  <button type="button" data-node-filter="conflicts" onclick="setNodeFilter('conflicts')">存在冲突</button>
+                </div>
+                <div class="search-wrap" style="max-width:280px">
+                  <svg class="icon icon-sm search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="node-search" type="search" placeholder="搜索文件名、标题、作者或哈希..." oninput="renderNodes()" />
+                </div>
+              </div>
+            </div>
+            <div id="nodes-list" style="display:flex;flex-direction:column;gap:8px"></div>
+          </div>
         </div>
       </div>
     </section>
@@ -1826,7 +1847,7 @@ dialog.modal::backdrop {
                   <tr>
                     <th scope="col">设备名称</th>
                     <th scope="col">系统与架构</th>
-                    <th scope="col">版本</th>
+                    <th scope="col">链高度 / 版本</th>
                     <th scope="col">P2P 地址</th>
                     <th scope="col">发现方式</th>
                     <th scope="col">状态</th>
@@ -2058,12 +2079,14 @@ const state = {
   memos: [],
   files: [],
   nodes: [],
+  blocks: [],
   peers: [],
   githubReleases: null,
   selectedMemoId: null,
   memoPinned: false,
   memoDirty: false,
   editorMode: 'split',
+  chainViewMode: 'blocks',
   nodeFilterKind: 'all',
   currentDagItemKey: null,
   currentDagView: null,
@@ -2073,7 +2096,7 @@ const state = {
 const TAB_TITLES = {
   memos: '备忘录',
   files: '共享文件',
-  nodes: '变更历史',
+  nodes: '同步链',
   peers: '局域网节点',
   install: '设备接入',
 };
@@ -2249,7 +2272,17 @@ function closeMobileRail() {
 
 function openConflictFilter() {
   switchTab('nodes');
+  setChainViewMode('txs');
   setNodeFilter('conflicts');
+}
+
+function setChainViewMode(mode) {
+  state.chainViewMode = mode;
+  document.querySelectorAll('[data-chain-mode]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.chainMode === mode);
+  });
+  document.getElementById('chain-blocks-wrap').style.display = mode === 'blocks' ? 'flex' : 'none';
+  document.getElementById('chain-txs-wrap').style.display = mode === 'txs' ? 'flex' : 'none';
 }
 
 function setNodeFilter(kind) {
@@ -2282,21 +2315,24 @@ async function api(url, opts = {}) {
 
 async function refreshAll() {
   try {
-    const [info, memos, files, nodes, peers] = await Promise.all([
+    const [info, memos, files, nodes, blocks, peers] = await Promise.all([
       api('/api/info'),
       api('/api/memos'),
       api('/api/files'),
       api('/api/nodes?limit=250'),
+      api('/api/chain/blocks?limit=100'),
       api('/api/peers'),
     ]);
     state.info = info;
     state.memos = memos;
     state.files = files;
     state.nodes = nodes;
+    state.blocks = blocks;
     state.peers = peers;
     renderHeader();
     renderMemoList();
     renderFiles();
+    renderChainView();
     renderNodes();
     renderPeers();
     if (!state.githubReleases) {
@@ -2327,6 +2363,11 @@ function renderHeader() {
     dbEl.title = i.db_path ? `SQLite3 数据库：${i.db_path}` : 'SQLite3 数据库';
   }
   document.getElementById('pop-p2p-port').textContent = `:${i.p2p_port}`;
+  if (i.chain) {
+    document.getElementById('pop-chain-height').textContent = `${i.chain.chain_id} · #${i.chain.height}`;
+    document.getElementById('pop-pubkey').textContent = `ed25519:${(i.chain.local_pubkey || '').slice(0, 14)}...`;
+    document.getElementById('pop-pubkey').title = i.chain.local_pubkey || '';
+  }
   document.getElementById('pop-cluster').textContent = i.cluster_id;
   document.getElementById('pop-shared-dir').textContent = i.shared_dir;
   document.getElementById('pop-shared-dir').title = i.shared_dir;
@@ -2822,6 +2863,109 @@ async function saveTextFileModal() {
   }
 }
 
+// ---- SYNC CHAIN EXPLORER ----
+function renderChainView() {
+  const c = state.info?.chain;
+  const overviewEl = document.getElementById('chain-overview-card');
+  if (overviewEl && c) {
+    overviewEl.innerHTML = `
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+        <span class="badge accent mono">链: ${esc(c.chain_id)}</span>
+        <span class="badge ok mono">高度 #${c.height}</span>
+        <span class="badge ${c.verified_ok ? 'ok' : 'danger'}">${c.verified_ok ? '全链验签通过 (Ed25519)' : '验签异常'}</span>
+        <span class="badge">${c.associated_memos} 备忘录 · ${c.associated_files} 共享文件</span>
+        ${c.fork_blocks > 0 ? `<span class="badge warn">${c.fork_blocks} 个历史分叉块</span>` : ''}
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--text-muted)">
+        <span>Head: <span class="mono">#${esc((c.head_block_hash || '').slice(0, 12))}</span></span>
+        <span>State Root: <span class="mono">#${esc((c.state_root || '').slice(0, 12))}</span></span>
+        <span>节点公钥: <span class="mono" title="${esc(c.local_pubkey)}">ed25519:${esc((c.local_pubkey || '').slice(0, 12))}...</span></span>
+      </div>
+    `;
+  }
+
+  const wrap = document.getElementById('chain-blocks-wrap');
+  if (!wrap) return;
+  if (!state.blocks || state.blocks.length === 0) {
+    wrap.innerHTML = `<div class="card"><div class="empty-state">暂无区块数据</div></div>`;
+    return;
+  }
+
+  const headHash = c?.head_block_hash || '';
+  wrap.innerHTML = state.blocks.map(b => {
+    const isGenesis = b.height === 0;
+    const isHead = b.block_hash === headHash;
+    const txHtml = (b.txs || []).map(t => {
+      const label = t.kind === 'memo' ? (t.title || t.item_key) : t.item_key.replace(/^file:/, '');
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:#fafbfc;border:1px solid var(--border);border-radius:6px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0">
+            ${actionTag(t.action)}
+            <span class="badge">${t.kind === 'memo' ? '备忘录' : '文件'}</span>
+            <strong style="font-size:12.5px">${esc(label)}</strong>
+            <span class="mono muted">#${esc(t.tx_hash.slice(0, 8))}</span>
+            <span class="muted" style="font-size:12px">${esc(t.summary)}</span>
+          </div>
+          <button type="button" class="sm" data-open-dag="${esc(t.item_key)}">查看资产历史</button>
+        </div>
+      `;
+    }).join('');
+
+    return `
+      <div class="card" style="${!b.is_canonical ? 'border-left:3px solid var(--amber-dot);opacity:0.86' : (isHead ? 'border-color:var(--accent-border)' : '')}">
+        <div class="card-header">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="badge ${b.is_canonical ? (isHead ? 'accent' : 'ok') : 'warn'} mono">Block #${b.height}</span>
+            ${isGenesis ? '<span class="badge">创世块</span>' : ''}
+            ${isHead ? '<span class="badge accent">当前主链尖端</span>' : ''}
+            ${!b.is_canonical ? '<span class="badge warn">分叉旁支（非冲突交易已重锚）</span>' : ''}
+            <span class="badge ${b.verified ? 'ok' : 'danger'}">${b.verified ? 'Ed25519 已验签' : '验签失败'}</span>
+            <span class="mono muted">#${esc(b.block_hash.slice(0, 12))}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="muted" style="font-size:12px">${isGenesis ? 'Genesis' : `${osBadge(b.proposer_os)} ${esc(b.proposer_name)}`} · ${b.timestamp_ms ? fmtTime(b.timestamp_ms) : 'Genesis'}</span>
+            ${b.is_canonical && !isHead ? `<button type="button" class="warn sm" data-chain-rollback="${esc(b.block_hash)}" data-block-height="${b.height}">回滚整链至此高度</button>` : ''}
+          </div>
+        </div>
+        <div class="card-body" style="display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--text-muted)">
+            <span>Prev: <span class="mono">#${esc(b.prev_hash.slice(0, 12))}</span></span>
+            <span>State Root: <span class="mono">#${esc(b.state_root.slice(0, 12))}</span></span>
+            ${!isGenesis ? `<span>Proposer PubKey: <span class="mono">ed25519:${esc(b.proposer_pubkey.slice(0, 12))}</span></span>` : ''}
+          </div>
+          ${txHtml || `<div class="muted" style="font-size:12px">${isGenesis ? '同步链创世区块，旗下关联所有备忘录与共享文件资产。' : '无关联交易'}</div>`}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+document.getElementById('chain-blocks-wrap').addEventListener('click', async e => {
+  const dagBtn = e.target.closest('[data-open-dag]');
+  if (dagBtn) {
+    openDagModal(dagBtn.dataset.openDag);
+    return;
+  }
+  const rbBtn = e.target.closest('[data-chain-rollback]');
+  if (rbBtn) {
+    const hash = rbBtn.dataset.chainRollback;
+    const h = rbBtn.dataset.blockHeight;
+    const ok = await confirmDialog('回滚整条同步链', `确定将全部备忘录与共享文件状态恢复到 Block #${h}？该操作会在链顶生成一个新的恢复区块，原有历史区块全部保留。`, '确认回滚', 'warn');
+    if (!ok) return;
+    try {
+      const res = await api('/api/chain/rollback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_block_hash: hash }),
+      });
+      showToast(`已生成链恢复区块 #${res.block.height}`);
+      await refreshAll();
+    } catch (err) {
+      showToast('链回滚失败：' + err.message);
+    }
+  }
+});
+
 // ---- NODES TIMELINE ----
 function renderNodes() {
   const kindFilter = state.nodeFilterKind;
@@ -3128,7 +3272,10 @@ function renderPeers() {
     <tr>
       <td><strong>${esc(p.node_name)}</strong> <span class="mono muted">(${p.node_id.slice(0, 8)})</span></td>
       <td>${osBadge(p.os_name)} <span class="mono muted" style="margin-left:4px">${esc(p.platform || p.os_name)}</span></td>
-      <td><span class="badge mono ${p.app_version && p.app_version !== myVer ? 'warn' : 'ok'}">v${esc(p.app_version || '0.0.0')}</span></td>
+      <td>
+        <span class="badge mono" style="margin-right:4px">#${p.chain_height ?? 0}</span>
+        <span class="badge mono ${p.app_version && p.app_version !== myVer ? 'warn' : 'ok'}">v${esc(p.app_version || '0.0.0')}</span>
+      </td>
       <td class="mono">${esc(p.addr)}</td>
       <td><span class="badge">${esc(p.discovered_via)}</span></td>
       <td><span class="badge ${p.status === 'online' ? 'ok' : ''}">${p.status === 'online' ? '在线' : esc(p.status)}</span></td>

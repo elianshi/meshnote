@@ -33,6 +33,10 @@ pub struct CliArgs {
     #[arg(long, default_value = "elianshi/meshnote", env = "MESHNOTE_GITHUB_REPO")]
     pub github_repo: String,
 
+    /// Default sync chain identifier (one complete chain linking memos & shared files)
+    #[arg(long, default_value = "main", env = "MESHNOTE_CHAIN")]
+    pub chain: String,
+
     /// Data directory for DAG metadata, blobs, and shared files
     #[arg(long, env = "MESHNOTE_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
@@ -79,6 +83,10 @@ pub struct RuntimeConfig {
     pub app_version: String,
     pub auto_update: bool,
     pub github_repo: String,
+    pub chain_id: String,
+    pub node_pubkey: String,
+    #[serde(skip)]
+    pub node_secret_hex: String,
     pub secret: String,
     pub cluster_id: String,
     pub data_dir: PathBuf,
@@ -162,30 +170,47 @@ pub fn detect_lan_ipv4s() -> Vec<String> {
     ips
 }
 
-pub fn load_or_create_node_id(meta_dir: &Path) -> anyhow::Result<String> {
+pub fn load_or_create_node_identity(meta_dir: &Path) -> anyhow::Result<(String, crate::crypto::NodeKeypair)> {
     fs::create_dir_all(meta_dir)?;
     let db = crate::db::SqliteStore::open(meta_dir)?;
-    if let Some(existing) = db.get_kv("node_id") {
+    let id = if let Some(existing) = db.get_kv("node_id") {
         let trimmed = existing.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
-    let legacy_path = meta_dir.join("node_id");
-    let id = if legacy_path.exists() {
-        let content = fs::read_to_string(&legacy_path)?;
-        let trimmed = content.trim();
         if !trimmed.is_empty() {
             trimmed.to_string()
         } else {
             Uuid::new_v4().to_string()
         }
     } else {
-        Uuid::new_v4().to_string()
+        let legacy_path = meta_dir.join("node_id");
+        let val = if legacy_path.exists() {
+            let content = fs::read_to_string(&legacy_path)?;
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                Uuid::new_v4().to_string()
+            }
+        } else {
+            Uuid::new_v4().to_string()
+        };
+        db.set_kv("node_id", &val)?;
+        val
     };
-    db.set_kv("node_id", &id)?;
-    let _ = fs::write(&legacy_path, &id);
-    Ok(id)
+
+    let keypair = if let Some(sec_hex) = db.get_kv("ed25519_secret_hex") {
+        crate::crypto::NodeKeypair::from_secret_hex(&sec_hex)
+            .unwrap_or_else(|_| crate::crypto::NodeKeypair::generate())
+    } else {
+        let kp = crate::crypto::NodeKeypair::generate();
+        db.set_kv("ed25519_secret_hex", &kp.secret_hex)?;
+        db.set_kv("ed25519_pubkey_hex", &kp.pubkey_hex)?;
+        kp
+    };
+    if db.get_kv("ed25519_pubkey_hex").as_deref() != Some(keypair.pubkey_hex.as_str()) {
+        db.set_kv("ed25519_pubkey_hex", &keypair.pubkey_hex)?;
+    }
+
+    Ok((id, keypair))
 }
 
 impl RuntimeConfig {
@@ -196,7 +221,13 @@ impl RuntimeConfig {
         fs::create_dir_all(&meta_dir)?;
         fs::create_dir_all(&shared_dir)?;
 
-        let node_id = load_or_create_node_id(&meta_dir)?;
+        let (node_id, keypair) = load_or_create_node_identity(&meta_dir)?;
+        let chain_id = args.chain.trim().to_string();
+        let chain_id = if chain_id.is_empty() {
+            "main".to_string()
+        } else {
+            chain_id
+        };
         let node_name = args
             .name
             .filter(|s| !s.trim().is_empty())
@@ -217,6 +248,9 @@ impl RuntimeConfig {
             app_version,
             auto_update: !args.no_auto_update,
             github_repo: args.github_repo,
+            chain_id,
+            node_pubkey: keypair.pubkey_hex,
+            node_secret_hex: keypair.secret_hex,
             secret: args.secret,
             cluster_id,
             data_dir,

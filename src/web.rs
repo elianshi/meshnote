@@ -1,3 +1,4 @@
+use crate::chain::ChainOverview;
 use crate::dag::{ItemKind, MemoPayload};
 use crate::github::GithubReleaseService;
 use crate::p2p::P2pEngine;
@@ -54,6 +55,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/items/rollback", post(rollback_item))
         .route("/api/items/resolve", post(resolve_conflict))
         .route("/api/diff", get(diff_nodes))
+        .route("/api/chain/overview", get(get_chain_overview))
+        .route("/api/chain/blocks", get(get_chain_blocks))
+        .route("/api/chain/block/:hash", get(get_chain_block))
+        .route("/api/chain/rollback", post(rollback_chain))
         .route("/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(CorsLayer::permissive())
@@ -97,6 +102,7 @@ struct InfoResponse {
     data_dir: String,
     db_path: String,
     db_size_bytes: u64,
+    chain: ChainOverview,
     update_status: UpdateStatusView,
     stats: InfoStats,
 }
@@ -109,14 +115,7 @@ async fn get_info(State(state): State<AppState>) -> Json<InfoResponse> {
     let lan_ips = crate::config::detect_lan_ipv4s();
     let db_path = state.workspace.db().db_path().display().to_string();
     let db_size_bytes = state.workspace.db().db_size_bytes();
-    let dag = state.workspace.dag.read().await;
-    let memos: Vec<_> = dag.list_memos().into_iter().filter(|m| !m.deleted).collect();
-    let files: Vec<_> = dag.list_files().into_iter().filter(|f| !f.deleted).collect();
-    let conflicts = dag
-        .all_item_heads()
-        .into_iter()
-        .filter(|h| h.conflicted)
-        .count();
+    let chain = state.workspace.chain_overview().await;
 
     Json(InfoResponse {
         node_id: cfg.node_id.clone(),
@@ -135,14 +134,15 @@ async fn get_info(State(state): State<AppState>) -> Json<InfoResponse> {
         data_dir: cfg.data_dir.display().to_string(),
         db_path,
         db_size_bytes,
-        update_status,
         stats: InfoStats {
-            memos: memos.len(),
-            files: files.len(),
-            nodes: dag.node_count(),
-            conflicts,
+            memos: chain.associated_memos,
+            files: chain.associated_files,
+            nodes: chain.total_txs,
+            conflicts: chain.conflicted_items,
             peers: peers.len(),
         },
+        chain,
+        update_status,
     })
 }
 
@@ -816,15 +816,16 @@ async fn serve_shared_file(
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid path".to_string()))?;
     let item_key = format!("file:{}", clean);
     let bytes = {
-        let dag = state.workspace.dag.read().await;
-        let active = dag
-            .active_node_for_item(&item_key)
+        let chain = state.workspace.chain.read().await;
+        let (hash_opt, deleted) = chain
+            .active_blob_for_item(&item_key)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "file not found".to_string()))?;
-        let hash = active
-            .blob_hash
-            .as_deref()
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "file is deleted".to_string()))?;
-        dag.read_blob_bytes(hash)
+        if deleted {
+            return Err((StatusCode::NOT_FOUND, "file is deleted".to_string()));
+        }
+        let hash = hash_opt.ok_or_else(|| (StatusCode::NOT_FOUND, "file is deleted".to_string()))?;
+        let dag = state.workspace.dag.read().await;
+        dag.read_blob_bytes(&hash)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
 
@@ -869,11 +870,11 @@ async fn get_node_content(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let dag = state.workspace.dag.read().await;
-    let node = dag
-        .get_node(&id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "node not found".to_string()))?
-        .clone();
+    let node = state
+        .workspace
+        .get_node_view(&id)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "node/tx not found".to_string()))?;
 
     let Some(ref hash) = node.blob_hash else {
         return Ok(Json(serde_json::json!({
@@ -884,9 +885,11 @@ async fn get_node_content(
         })));
     };
 
-    let bytes = dag
-        .read_blob_bytes(hash)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let bytes = {
+        let dag = state.workspace.dag.read().await;
+        dag.read_blob_bytes(hash)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
 
     match node.kind {
         ItemKind::Memo => {
@@ -990,6 +993,51 @@ async fn diff_nodes(
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(diff))
+}
+
+#[derive(Deserialize)]
+struct BlocksQuery {
+    limit: Option<usize>,
+}
+
+async fn get_chain_overview(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.workspace.chain_overview().await)
+}
+
+async fn get_chain_blocks(
+    State(state): State<AppState>,
+    Query(q): Query<BlocksQuery>,
+) -> impl IntoResponse {
+    Json(state.workspace.list_blocks(q.limit.unwrap_or(100)).await)
+}
+
+async fn get_chain_block(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let block = state
+        .workspace
+        .get_block(&hash)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "block not found".to_string()))?;
+    Ok(Json(block))
+}
+
+#[derive(Deserialize)]
+struct ChainRollbackReq {
+    target_block_hash: String,
+}
+
+async fn rollback_chain(
+    State(state): State<AppState>,
+    Json(req): Json<ChainRollbackReq>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let block = state
+        .workspace
+        .rollback_chain_to_block(&req.target_block_hash)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "block": block })))
 }
 
 async fn ws_handler(

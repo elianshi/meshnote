@@ -1,7 +1,8 @@
+use crate::chain::ChainBlock;
 use crate::crypto::{
     sign_beacon, sign_handshake, verify_beacon, verify_handshake, SessionCipher,
 };
-use crate::dag::{is_valid_sha256_hex, ChangeNode};
+use crate::dag::is_valid_sha256_hex;
 use crate::updater::{is_higher_version, UpdateArtifactInfo, UpdateManager};
 use crate::workspace::{WorkspaceEvent, WorkspaceManager};
 use anyhow::{anyhow, Result};
@@ -34,6 +35,9 @@ pub struct PeerInfo {
     pub os_name: String,
     pub platform: String,
     pub app_version: String,
+    pub chain_id: String,
+    pub chain_height: u64,
+    pub node_pubkey: String,
     pub addr: String,
     pub p2p_port: u16,
     pub http_port: u16,
@@ -54,6 +58,12 @@ struct DiscoveryBeacon {
     platform: String,
     #[serde(default)]
     app_version: String,
+    #[serde(default)]
+    chain_id: String,
+    #[serde(default)]
+    chain_height: u64,
+    #[serde(default)]
+    node_pubkey: String,
     p2p_port: u16,
     http_port: u16,
     timestamp_ms: i64,
@@ -70,6 +80,12 @@ struct HandshakeInit {
     platform: String,
     #[serde(default)]
     app_version: String,
+    #[serde(default)]
+    chain_id: String,
+    #[serde(default)]
+    chain_height: u64,
+    #[serde(default)]
+    node_pubkey: String,
     p2p_port: u16,
     http_port: u16,
     nonce: [u8; 32],
@@ -86,6 +102,12 @@ struct HandshakeAck {
     platform: String,
     #[serde(default)]
     app_version: String,
+    #[serde(default)]
+    chain_id: String,
+    #[serde(default)]
+    chain_height: u64,
+    #[serde(default)]
+    node_pubkey: String,
     p2p_port: u16,
     http_port: u16,
     nonce: [u8; 32],
@@ -95,17 +117,22 @@ struct HandshakeAck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireMsg {
-    GetInventory,
-    Inventory { node_ids: Vec<String> },
-    GetNodes { ids: Vec<String> },
-    Nodes { nodes: Vec<ChangeNode> },
+    GetChainSummary { chain_id: String },
+    ChainSummary {
+        chain_id: String,
+        height: u64,
+        head_hash: String,
+        block_hashes: Vec<(u64, String)>,
+    },
+    GetBlocks { hashes: Vec<String> },
+    Blocks { blocks: Vec<ChainBlock> },
+    PutBlocks { blocks: Vec<ChainBlock> },
     GetBlob { hash: String },
     BlobHeader { hash: String, total_size: u64, found: bool },
     BlobChunk { data: Vec<u8> },
     CheckMissingBlobs { hashes: Vec<String> },
     MissingBlobs { hashes: Vec<String> },
     PutBlobHeader { hash: String, total_size: u64 },
-    PutNodes { nodes: Vec<ChangeNode> },
     GetUpdateArtifact { platform: String },
     UpdateArtifactOffer { info: Option<UpdateArtifactInfo> },
     GetUpdateBinary { version: String, platform: String },
@@ -176,16 +203,12 @@ impl P2pEngine {
 
     pub async fn start(self: &Arc<Self>) -> Result<u16> {
         let bind_addr = format!("0.0.0.0:{}", self.workspace.config.p2p_port);
-        let listener = bind_tcp_listener_with_retry(
-            &bind_addr,
-            self.workspace.config.wait_bind,
-        )
-        .await?;
+        let listener =
+            bind_tcp_listener_with_retry(&bind_addr, self.workspace.config.wait_bind).await?;
         let local_port = listener.local_addr()?.port();
         *self.actual_p2p_port.write().await = local_port;
         tracing::info!("P2P TCP server listening on 0.0.0.0:{}", local_port);
 
-        // 1. Accept inbound P2P connections
         let eng_accept = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -194,7 +217,11 @@ impl P2pEngine {
                         let eng = Arc::clone(&eng_accept);
                         tokio::spawn(async move {
                             if let Err(e) = eng.handle_inbound(stream, remote_addr).await {
-                                tracing::debug!("Inbound P2P session from {} ended: {}", remote_addr, e);
+                                tracing::debug!(
+                                    "Inbound P2P session from {} ended: {}",
+                                    remote_addr,
+                                    e
+                                );
                             }
                         });
                     }
@@ -206,12 +233,10 @@ impl P2pEngine {
             }
         });
 
-        // 2. UDP LAN discovery (unless disabled)
         if !self.workspace.config.no_discovery {
             self.spawn_udp_discovery(local_port);
         }
 
-        // 3. Immediate sync trigger on local commits + periodic anti-entropy & version check loop
         let eng_sync = Arc::clone(self);
         let mut rx = self.workspace.local_commit_tx.subscribe();
         tokio::spawn(async move {
@@ -256,7 +281,8 @@ impl P2pEngine {
             loop {
                 match sock.recv_from(&mut buf) {
                     Ok((len, src_addr)) => {
-                        let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..len]) else {
+                        let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..len])
+                        else {
                             continue;
                         };
                         if beacon.node_id == config.node_id || beacon.cluster_id != config.cluster_id
@@ -288,6 +314,11 @@ impl P2pEngine {
                             } else {
                                 beacon.platform
                             };
+                            let peer_chain = if beacon.chain_id.is_empty() {
+                                "main".to_string()
+                            } else {
+                                beacon.chain_id
+                            };
                             let is_new = eng
                                 .upsert_discovered_peer(
                                     beacon.node_id,
@@ -295,6 +326,9 @@ impl P2pEngine {
                                     beacon.os_name,
                                     peer_plat,
                                     peer_ver.clone(),
+                                    peer_chain,
+                                    beacon.chain_height,
+                                    beacon.node_pubkey,
                                     peer_addr.clone(),
                                     beacon.p2p_port,
                                     beacon.http_port,
@@ -315,7 +349,7 @@ impl P2pEngine {
             }
         });
 
-        let config_tx = self.workspace.config.clone();
+        let eng_tx = Arc::clone(self);
         tokio::spawn(async move {
             let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
                 return;
@@ -325,6 +359,8 @@ impl P2pEngine {
             let mcast_target = SocketAddr::new(IpAddr::V4(MULTICAST_ADDR), discovery_port);
 
             loop {
+                let config_tx = &eng_tx.workspace.config;
+                let chain_height = eng_tx.workspace.chain.read().await.head_height();
                 let ts = Utc::now().timestamp_millis();
                 let hmac = sign_beacon(
                     &config_tx.secret,
@@ -340,6 +376,9 @@ impl P2pEngine {
                     os_name: config_tx.os_name.clone(),
                     platform: config_tx.platform.clone(),
                     app_version: config_tx.app_version.clone(),
+                    chain_id: config_tx.chain_id.clone(),
+                    chain_height,
+                    node_pubkey: config_tx.node_pubkey.clone(),
                     p2p_port: tcp_port,
                     http_port: config_tx.http_port,
                     timestamp_ms: ts,
@@ -362,6 +401,9 @@ impl P2pEngine {
         os_name: String,
         platform: String,
         app_version: String,
+        chain_id: String,
+        chain_height: u64,
+        node_pubkey: String,
         addr: String,
         p2p_port: u16,
         http_port: u16,
@@ -376,6 +418,9 @@ impl P2pEngine {
             os_name: os_name.clone(),
             platform: platform.clone(),
             app_version: app_version.clone(),
+            chain_id: chain_id.clone(),
+            chain_height,
+            node_pubkey: node_pubkey.clone(),
             addr: addr.clone(),
             p2p_port,
             http_port,
@@ -389,6 +434,11 @@ impl P2pEngine {
         entry.os_name = os_name;
         entry.platform = platform;
         entry.app_version = app_version;
+        entry.chain_id = chain_id;
+        entry.chain_height = chain_height;
+        if !node_pubkey.is_empty() {
+            entry.node_pubkey = node_pubkey;
+        }
         if via != "inbound" {
             entry.addr = addr;
             entry.p2p_port = p2p_port;
@@ -459,6 +509,7 @@ impl P2pEngine {
             tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
         let my_p2p_port = self.p2p_port().await;
         let cfg = &self.workspace.config;
+        let my_height = self.workspace.chain.read().await.head_height();
 
         let mut client_nonce = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut client_nonce);
@@ -469,6 +520,9 @@ impl P2pEngine {
             os_name: cfg.os_name.clone(),
             platform: cfg.platform.clone(),
             app_version: cfg.app_version.clone(),
+            chain_id: cfg.chain_id.clone(),
+            chain_height: my_height,
+            node_pubkey: cfg.node_pubkey.clone(),
             p2p_port: my_p2p_port,
             http_port: cfg.http_port,
             nonce: client_nonce,
@@ -498,6 +552,11 @@ impl P2pEngine {
         } else {
             ack.platform.clone()
         };
+        let peer_chain = if ack.chain_id.is_empty() {
+            cfg.chain_id.clone()
+        } else {
+            ack.chain_id.clone()
+        };
 
         self.upsert_discovered_peer(
             ack.node_id.clone(),
@@ -505,6 +564,9 @@ impl P2pEngine {
             ack.os_name.clone(),
             peer_plat,
             peer_ver.clone(),
+            peer_chain,
+            ack.chain_height,
+            ack.node_pubkey.clone(),
             addr.to_string(),
             ack.p2p_port,
             ack.http_port,
@@ -512,48 +574,59 @@ impl P2pEngine {
         )
         .await;
 
-        // 1. Exchange inventory
-        send_wire(&mut stream, &mut cipher, &WireMsg::GetInventory).await?;
-        let remote_ids = match recv_wire(&mut stream, &mut cipher).await? {
-            WireMsg::Inventory { node_ids } => node_ids,
-            other => return Err(anyhow!("unexpected inventory response: {:?}", other)),
+        // 1. Exchange sync chain block inventory
+        send_wire(
+            &mut stream,
+            &mut cipher,
+            &WireMsg::GetChainSummary {
+                chain_id: cfg.chain_id.clone(),
+            },
+        )
+        .await?;
+        let remote_blocks = match recv_wire(&mut stream, &mut cipher).await? {
+            WireMsg::ChainSummary { block_hashes, .. } => block_hashes,
+            other => return Err(anyhow!("unexpected chain summary response: {:?}", other)),
         };
 
-        let local_ids: HashSet<String> = {
-            let dag = self.workspace.dag.read().await;
-            dag.all_node_ids().into_iter().collect()
+        let local_block_hashes: HashSet<String> = {
+            let chain = self.workspace.chain.read().await;
+            chain.blocks.keys().cloned().collect()
         };
-        let remote_set: HashSet<String> = remote_ids.iter().cloned().collect();
+        let remote_block_set: HashSet<String> =
+            remote_blocks.iter().map(|(_, h)| h.clone()).collect();
 
-        // 2. Pull missing nodes + blobs from remote
-        let missing_locally: Vec<String> = remote_ids
+        // 2. Pull missing blocks + blobs from remote
+        let missing_locally: Vec<String> = remote_blocks
             .into_iter()
-            .filter(|id| !local_ids.contains(id))
+            .filter(|(h, hash)| *h > 0 && !local_block_hashes.contains(hash))
+            .map(|(_, hash)| hash)
             .collect();
 
-        let mut pulled_nodes = Vec::new();
-        for chunk in missing_locally.chunks(100) {
+        let mut pulled_blocks = Vec::new();
+        for chunk in missing_locally.chunks(50) {
             send_wire(
                 &mut stream,
                 &mut cipher,
-                &WireMsg::GetNodes {
-                    ids: chunk.to_vec(),
+                &WireMsg::GetBlocks {
+                    hashes: chunk.to_vec(),
                 },
             )
             .await?;
             match recv_wire(&mut stream, &mut cipher).await? {
-                WireMsg::Nodes { nodes } => pulled_nodes.extend(nodes),
-                other => return Err(anyhow!("unexpected nodes response: {:?}", other)),
+                WireMsg::Blocks { blocks } => pulled_blocks.extend(blocks),
+                other => return Err(anyhow!("unexpected blocks response: {:?}", other)),
             }
         }
 
         let mut needed_blobs: HashSet<String> = HashSet::new();
         {
             let dag = self.workspace.dag.read().await;
-            for n in &pulled_nodes {
-                if let Some(ref h) = n.blob_hash {
-                    if !dag.has_blob(h) {
-                        needed_blobs.insert(h.clone());
+            for b in &pulled_blocks {
+                for tx in &b.txs {
+                    if let Some(ref h) = tx.blob_hash {
+                        if !dag.has_blob(h) {
+                            needed_blobs.insert(h.clone());
+                        }
                     }
                 }
             }
@@ -563,31 +636,31 @@ impl P2pEngine {
             self.pull_blob(&mut stream, &mut cipher, &hash).await?;
         }
 
-        let new_pulled = if !pulled_nodes.is_empty() {
+        let new_pulled = if !pulled_blocks.is_empty() {
             self.workspace
-                .ingest_remote_nodes_batch(pulled_nodes)
+                .ingest_remote_blocks_batch(pulled_blocks)
                 .await?
         } else {
             0
         };
 
-        // 3. Push nodes missing on remote
-        let missing_remotely: Vec<String> = local_ids
-            .into_iter()
-            .filter(|id| !remote_set.contains(id))
-            .collect();
+        // 3. Push blocks missing on remote (after re-anchoring, check current local blocks)
+        let blocks_to_push: Vec<ChainBlock> = {
+            let chain = self.workspace.chain.read().await;
+            let mut list: Vec<ChainBlock> = chain
+                .blocks
+                .values()
+                .filter(|b| b.height > 0 && !remote_block_set.contains(&b.block_hash))
+                .cloned()
+                .collect();
+            list.sort_by_key(|b| b.height);
+            list
+        };
 
-        if !missing_remotely.is_empty() {
-            let nodes_to_push: Vec<ChangeNode> = {
-                let dag = self.workspace.dag.read().await;
-                missing_remotely
-                    .iter()
-                    .filter_map(|id| dag.get_node(id).cloned())
-                    .collect()
-            };
-            let blob_hashes: Vec<String> = nodes_to_push
+        if !blocks_to_push.is_empty() {
+            let blob_hashes: Vec<String> = blocks_to_push
                 .iter()
-                .filter_map(|n| n.blob_hash.clone())
+                .flat_map(|b| b.txs.iter().filter_map(|t| t.blob_hash.clone()))
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
@@ -610,23 +683,23 @@ impl P2pEngine {
                 }
             }
 
-            for chunk in nodes_to_push.chunks(100) {
+            for chunk in blocks_to_push.chunks(50) {
                 send_wire(
                     &mut stream,
                     &mut cipher,
-                    &WireMsg::PutNodes {
-                        nodes: chunk.to_vec(),
+                    &WireMsg::PutBlocks {
+                        blocks: chunk.to_vec(),
                     },
                 )
                 .await?;
                 match recv_wire(&mut stream, &mut cipher).await? {
                     WireMsg::Ack { ok: true, .. } => {}
-                    other => return Err(anyhow!("unexpected PutNodes ack: {:?}", other)),
+                    other => return Err(anyhow!("unexpected PutBlocks ack: {:?}", other)),
                 }
             }
         }
 
-        // 4. Version check & automatic self-update if peer (or peer's artifact store) has a higher version
+        // 4. Version check & automatic self-update
         self.maybe_pull_and_apply_update(&mut stream, &mut cipher, &ack.node_name, &peer_ver)
             .await;
 
@@ -697,7 +770,9 @@ impl P2pEngine {
             };
 
             if !is_higher_version(&art.version, &cfg.app_version) {
-                self.updater.mark_update_error("offered version is not newer".into()).await;
+                self.updater
+                    .mark_update_error("offered version is not newer".into())
+                    .await;
                 return Ok(());
             }
 
@@ -757,6 +832,7 @@ impl P2pEngine {
     ) -> Result<()> {
         let cfg = &self.workspace.config;
         let my_p2p_port = self.p2p_port().await;
+        let my_height = self.workspace.chain.read().await.head_height();
 
         let init: HandshakeInit = read_plain_json(&mut stream).await?;
         if init.cluster_id != cfg.cluster_id {
@@ -778,6 +854,9 @@ impl P2pEngine {
             os_name: cfg.os_name.clone(),
             platform: cfg.platform.clone(),
             app_version: cfg.app_version.clone(),
+            chain_id: cfg.chain_id.clone(),
+            chain_height: my_height,
+            node_pubkey: cfg.node_pubkey.clone(),
             p2p_port: my_p2p_port,
             http_port: cfg.http_port,
             nonce: server_nonce,
@@ -798,6 +877,11 @@ impl P2pEngine {
         } else {
             init.platform.clone()
         };
+        let peer_chain = if init.chain_id.is_empty() {
+            cfg.chain_id.clone()
+        } else {
+            init.chain_id.clone()
+        };
 
         self.upsert_discovered_peer(
             init.node_id.clone(),
@@ -805,6 +889,9 @@ impl P2pEngine {
             init.os_name.clone(),
             peer_plat,
             peer_ver.clone(),
+            peer_chain,
+            init.chain_height,
+            init.node_pubkey.clone(),
             peer_addr.clone(),
             init.p2p_port,
             init.http_port,
@@ -817,31 +904,37 @@ impl P2pEngine {
         loop {
             let msg = recv_wire(&mut stream, &mut cipher).await?;
             match msg {
-                WireMsg::GetInventory => {
-                    let node_ids = self.workspace.dag.read().await.all_node_ids();
-                    send_wire(&mut stream, &mut cipher, &WireMsg::Inventory { node_ids }).await?;
+                WireMsg::GetChainSummary { chain_id } => {
+                    let chain = self.workspace.chain.read().await;
+                    let block_hashes = if chain.chain_id == chain_id {
+                        chain.all_block_hashes_ordered()
+                    } else {
+                        Vec::new()
+                    };
+                    send_wire(
+                        &mut stream,
+                        &mut cipher,
+                        &WireMsg::ChainSummary {
+                            chain_id: chain.chain_id.clone(),
+                            height: chain.head_height(),
+                            head_hash: chain.head_hash(),
+                            block_hashes,
+                        },
+                    )
+                    .await?;
                 }
-                WireMsg::GetNodes { ids } => {
-                    let dag = self.workspace.dag.read().await;
-                    let nodes: Vec<ChangeNode> =
-                        ids.iter().filter_map(|id| dag.get_node(id).cloned()).collect();
-                    send_wire(&mut stream, &mut cipher, &WireMsg::Nodes { nodes }).await?;
-                }
-                WireMsg::GetBlob { hash } => {
-                    self.send_blob_response(&mut stream, &mut cipher, &hash).await?;
-                }
-                WireMsg::CheckMissingBlobs { hashes } => {
-                    let dag = self.workspace.dag.read().await;
-                    let missing: Vec<String> = hashes
-                        .into_iter()
-                        .filter(|h| !dag.has_blob(h))
+                WireMsg::GetBlocks { hashes } => {
+                    let chain = self.workspace.chain.read().await;
+                    let mut blocks: Vec<ChainBlock> = hashes
+                        .iter()
+                        .filter_map(|h| chain.get_block(h).cloned())
                         .collect();
-                    send_wire(&mut stream, &mut cipher, &WireMsg::MissingBlobs { hashes: missing })
-                        .await?;
+                    blocks.sort_by_key(|b| b.height);
+                    send_wire(&mut stream, &mut cipher, &WireMsg::Blocks { blocks }).await?;
                 }
-                WireMsg::PutBlobHeader { hash, total_size } => {
-                    self.recv_blob_stream(&mut stream, &mut cipher, &hash, total_size)
-                        .await?;
+                WireMsg::PutBlocks { blocks } => {
+                    let n = self.workspace.ingest_remote_blocks_batch(blocks).await?;
+                    total_pushed_in += n;
                     send_wire(
                         &mut stream,
                         &mut cipher,
@@ -852,9 +945,24 @@ impl P2pEngine {
                     )
                     .await?;
                 }
-                WireMsg::PutNodes { nodes } => {
-                    let n = self.workspace.ingest_remote_nodes_batch(nodes).await?;
-                    total_pushed_in += n;
+                WireMsg::GetBlob { hash } => {
+                    self.send_blob_response(&mut stream, &mut cipher, &hash)
+                        .await?;
+                }
+                WireMsg::CheckMissingBlobs { hashes } => {
+                    let dag = self.workspace.dag.read().await;
+                    let missing: Vec<String> =
+                        hashes.into_iter().filter(|h| !dag.has_blob(h)).collect();
+                    send_wire(
+                        &mut stream,
+                        &mut cipher,
+                        &WireMsg::MissingBlobs { hashes: missing },
+                    )
+                    .await?;
+                }
+                WireMsg::PutBlobHeader { hash, total_size } => {
+                    self.recv_blob_stream(&mut stream, &mut cipher, &hash, total_size)
+                        .await?;
                     send_wire(
                         &mut stream,
                         &mut cipher,
@@ -900,7 +1008,6 @@ impl P2pEngine {
         }
         let _ = self.workspace.events_tx.send(WorkspaceEvent::PeersUpdated);
 
-        // If the inbound peer advertised a higher version, automatically connect back to pull the update!
         if init.p2p_port > 0 && is_higher_version(&peer_ver, &cfg.app_version) {
             let eng = Arc::clone(self);
             tokio::spawn(async move {
@@ -992,7 +1099,8 @@ impl P2pEngine {
         if !found {
             return Err(anyhow!("peer does not have blob {}", hash));
         }
-        self.recv_blob_stream(stream, cipher, hash, total_size).await
+        self.recv_blob_stream(stream, cipher, hash, total_size)
+            .await
     }
 
     async fn push_blob(
