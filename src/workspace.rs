@@ -244,15 +244,25 @@ impl WorkspaceManager {
             let dag = self.dag.read().await;
             dag.blob_path(&blob_hash)
         };
-        if !blob_src.is_file() {
-            return Err(anyhow!("blob {} missing on disk", blob_hash));
-        }
 
         self.mark_echo_guard(rel_path, Some(blob_hash.clone()));
 
         let parent = target.parent().unwrap_or(&self.config.shared_dir);
         let tmp = parent.join(format!(".meshnote-tmp-{}", Uuid::new_v4()));
-        fs::copy(&blob_src, &tmp)?;
+        if blob_src.is_file() {
+            fs::copy(&blob_src, &tmp)?;
+        } else {
+            // Small blobs are also stored inline in SQLite. The blob file can be lost (crash
+            // between write and directory fsync, meta dir cleaned) while the authoritative copy is
+            // still in the DB — has_blob() counts that inline record as present, so the node loads
+            // fine. Requiring the blob file here made such files un-materialisable forever.
+            let bytes = {
+                let dag = self.dag.read().await;
+                dag.read_blob_bytes(&blob_hash)
+            }
+            .map_err(|e| anyhow!("blob {} missing on disk and not inline: {}", blob_hash, e))?;
+            fs::write(&tmp, &bytes)?;
+        }
         if let Err(e) = fs::rename(&tmp, &target) {
             let _ = fs::remove_file(&target);
             if let Err(e2) = fs::rename(&tmp, &target) {
@@ -385,8 +395,17 @@ impl WorkspaceManager {
 
     pub async fn handle_watched_paths(&self, paths: Vec<PathBuf>) {
         let mut seen = HashSet::new();
+        // macOS FSEvents reports already-resolved paths (/private/var/...), while shared_dir may
+        // keep the symlinked form (/var/...). Comparing only against the raw shared_dir made every
+        // event fail strip_prefix and get dropped, so live watching (and the initial change commit
+        // it drives) was silently dead there; only the 15s fallback scan still worked.
+        let shared_canon = self.config.shared_dir.canonicalize().ok();
         for abs in paths {
-            let Ok(rel) = abs.strip_prefix(&self.config.shared_dir) else {
+            let rel = abs
+                .strip_prefix(&self.config.shared_dir)
+                .ok()
+                .or_else(|| shared_canon.as_deref().and_then(|c| abs.strip_prefix(c).ok()));
+            let Some(rel) = rel else {
                 continue;
             };
             let Some(clean) = path_to_clean_posix(rel) else {
