@@ -187,6 +187,28 @@ impl SqliteStore {
             CREATE INDEX IF NOT EXISTS idx_chain_txs_item
                 ON chain_txs(chain_id, item_key, block_height DESC);",
         )?;
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vault_meta (
+                salt TEXT PRIMARY KEY,
+                verifier TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS totp_entries (
+                id TEXT PRIMARY KEY,
+                issuer TEXT,
+                account TEXT,
+                password_enc TEXT,
+                secret_enc TEXT NOT NULL,
+                digits INTEGER NOT NULL DEFAULT 6,
+                period INTEGER NOT NULL DEFAULT 30,
+                algorithm TEXT NOT NULL DEFAULT 'SHA1',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )?;
+
         Ok(())
     }
 
@@ -680,6 +702,127 @@ impl SqliteStore {
         )?;
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // Vault & TOTP entry CRUD
+    // -----------------------------------------------------------------------
+
+    pub fn vault_meta_exists(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM vault_meta", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) > 0
+    }
+
+    pub fn vault_meta_get(&self) -> Option<(String, String, String)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT salt, verifier, created_at FROM vault_meta LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).ok()
+    }
+
+    pub fn vault_meta_set(&self, salt: &str, verifier: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO vault_meta (salt, verifier, created_at) VALUES (?1, ?2, ?3)",
+            params![salt, verifier, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn totp_list(&self) -> Result<Vec<TotpEntryRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, issuer, account, password_enc, secret_enc, digits, period, algorithm, created_at, updated_at \
+             FROM totp_entries ORDER BY created_at ASC"
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TotpEntryRow {
+                id: row.get(0)?,
+                issuer: row.get(1)?,
+                account: row.get(2)?,
+                password_enc: row.get(3)?,
+                secret_enc: row.get(4)?,
+                digits: row.get(5)?,
+                period: row.get(6)?,
+                algorithm: row.get(7)?,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn totp_get(&self, id: &str) -> Result<Option<TotpEntryRow>> {
+        let conn = self.conn.lock().unwrap();
+        let result = conn.query_row(
+            "SELECT id, issuer, account, password_enc, secret_enc, digits, period, algorithm, created_at, updated_at \
+             FROM totp_entries WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(TotpEntryRow {
+                    id: row.get(0)?,
+                    issuer: row.get(1)?,
+                    account: row.get(2)?,
+                    password_enc: row.get(3)?,
+                    secret_enc: row.get(4)?,
+                    digits: row.get(5)?,
+                    period: row.get(6)?,
+                    algorithm: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            },
+        );
+        Ok(result.ok())
+    }
+
+    pub fn totp_insert(&self, row: &TotpEntryRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO totp_entries (id, issuer, account, password_enc, secret_enc, digits, period, algorithm, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![row.id, row.issuer, row.account, row.password_enc, row.secret_enc, row.digits, row.period, row.algorithm, row.created_at, row.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn totp_update(&self, row: &TotpEntryRow) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE totp_entries SET issuer=?2, account=?3, password_enc=?4, secret_enc=?5, digits=?6, period=?7, algorithm=?8, updated_at=?9 WHERE id=?1",
+            params![row.id, row.issuer, row.account, row.password_enc, row.secret_enc, row.digits, row.period, row.algorithm, row.updated_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn totp_delete(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("DELETE FROM totp_entries WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vault & TOTP entry data
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct TotpEntryRow {
+    pub id: String,
+    pub issuer: Option<String>,
+    pub account: Option<String>,
+    pub password_enc: Option<String>,
+    pub secret_enc: String,
+    pub digits: i64,
+    pub period: i64,
+    pub algorithm: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 fn kind_to_str(k: ItemKind) -> &'static str {

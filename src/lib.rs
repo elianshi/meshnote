@@ -1,4 +1,5 @@
 pub mod chain;
+pub mod totp;
 pub mod config;
 pub mod crypto;
 pub mod dag;
@@ -54,6 +55,8 @@ pub async fn start_node(config: RuntimeConfig) -> Result<RunningNode> {
         updater: Arc::clone(&updater),
         github: Arc::clone(&github),
         http_port,
+        vault_key: Arc::new(std::sync::Mutex::new(None)),
+        vault_fail_count: Arc::new(std::sync::Mutex::new(0)),
     };
     let app = build_router(state);
 

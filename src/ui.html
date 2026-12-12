@@ -1591,6 +1591,14 @@ dialog.modal::backdrop {
         <span id="cnt-peers" class="nav-count">0</span>
       </button>
 
+      <button type="button" class="nav-item" data-tab="totp" onclick="switchTab('totp')">
+        <span class="nav-item-left">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>身份器</span>
+        </span>
+        <span id="cnt-totp" class="nav-count">0</span>
+      </button>
+
       <button type="button" class="nav-item" data-tab="install" onclick="switchTab('install')">
         <span class="nav-item-left">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -2010,6 +2018,88 @@ dialog.modal::backdrop {
       </div>
     </section>
 
+    <!-- 2FA / TOTP AUTHENTICATOR VIEW -->
+    <section id="tab-totp" class="view" aria-label="身份器">
+      <div class="scroll-view">
+        <div class="page-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">身份器</h1>
+              <p class="page-desc">TOTP 两步验证码管理。保险库口令加密保护所有密钥，口令仅存在内存中，重启节点后需重新解锁。</p>
+            </div>
+          </div>
+
+          <!-- Vault setup form -->
+          <div id="totp-vault-setup" class="card" style="display:none">
+            <div class="card-header"><span class="card-title">设置保险库口令</span></div>
+            <div class="card-body" style="display:flex;flex-direction:column;gap:12px">
+              <div class="muted" style="font-size:12.5px">首次使用请设置保险库口令。口令用于加密所有 TOTP 密钥和密码，至少 6 个字符。<br/>口令遗忘后无法恢复，所有条目将永久丢失。</div>
+              <input id="totp-setup-pass" type="password" autocomplete="new-password" placeholder="设置保险库口令" style="width:320px;max-width:100%" />
+              <input id="totp-setup-pass2" type="password" autocomplete="new-password" placeholder="确认保险库口令" style="width:320px;max-width:100%" />
+              <div id="totp-setup-error" class="muted" style="font-size:12px;color:var(--red);display:none"></div>
+              <button type="button" class="primary sm" onclick="totpDoSetup()" style="width:fit-content">创建保险库</button>
+            </div>
+          </div>
+
+          <!-- Vault unlock form -->
+          <div id="totp-vault-unlock" class="card" style="display:none">
+            <div class="card-header"><span class="card-title">解锁保险库</span></div>
+            <div class="card-body" style="display:flex;flex-direction:column;gap:12px">
+              <input id="totp-unlock-pass" type="password" autocomplete="current-password" placeholder="输入保险库口令" style="width:320px;max-width:100%" onkeydown="if(event.key==='Enter')totpDoUnlock()" />
+              <div id="totp-unlock-error" class="muted" style="font-size:12px;color:var(--red);display:none"></div>
+              <button type="button" class="primary sm" onclick="totpDoUnlock()" style="width:fit-content">解锁</button>
+            </div>
+          </div>
+
+          <!-- Entry list + actions (shown when unlocked) -->
+          <div id="totp-main" style="display:none">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
+              <button type="button" class="sm" onclick="totpLock()">🔒 锁定保险库</button>
+            </div>
+
+            <!-- Add entry form -->
+            <div class="card" id="totp-add-card">
+              <div class="card-header"><span class="card-title" id="totp-form-title">添加账号</span></div>
+              <div class="card-body" style="display:flex;flex-direction:column;gap:10px">
+                <div style="display:flex;gap:10px;flex-wrap:wrap">
+                  <div style="display:flex;flex-direction:column;gap:4px;flex:1;min-width:140px">
+                    <div class="muted" style="font-size:12px">站点 / Issuer</div>
+                    <input id="totp-add-issuer" type="text" placeholder="如 GitHub" style="width:100%" />
+                  </div>
+                  <div style="display:flex;flex-direction:column;gap:4px;flex:1;min-width:140px">
+                    <div class="muted" style="font-size:12px">账号 / Account</div>
+                    <input id="totp-add-account" type="text" placeholder="如 user@example.com" style="width:100%" />
+                  </div>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:4px">
+                  <div class="muted" style="font-size:12px">密钥（BASE32）或粘贴 otpauth:// 链接自动填充</div>
+                  <input id="totp-add-secret" type="text" placeholder="JBSWY3DPEHPK3PXP" style="width:100%" oninput="totpTryParseUri(this.value)" />
+                  <input id="totp-add-uri" type="text" placeholder="otpauth://totp/..." style="width:100%;display:none" oninput="totpTryParseUri(this.value)" />
+                </div>
+                <div style="display:flex;flex-direction:column;gap:4px">
+                  <div class="muted" style="font-size:12px">账号密码（可选，加密保存）</div>
+                  <input id="totp-add-password" type="password" placeholder="留空则不保存" style="width:100%" />
+                </div>
+                <div id="totp-add-error" class="muted" style="font-size:12px;color:var(--red);display:none"></div>
+                <div style="display:flex;gap:8px">
+                  <button type="button" class="primary sm" onclick="totpSubmitEntry()" id="totp-add-btn">添加</button>
+                  <button type="button" class="sm" onclick="totpCancelEdit()" id="totp-cancel-btn" style="display:none">取消</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Entry list -->
+            <div id="totp-entry-list" class="card">
+              <div class="card-header"><span class="card-title">账号列表</span></div>
+              <div class="card-body" id="totp-entries-body">
+                <div class="muted" style="font-size:13px;text-align:center;padding:20px 0">加载中…</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- INSTALL / JOIN VIEW -->
     <section id="tab-install" class="view" aria-label="设备接入">
       <div class="scroll-view">
@@ -2295,6 +2385,7 @@ const TAB_TITLES = {
   nodes: '同步链',
   peers: '局域网节点',
   install: '设备接入',
+  totp: '身份器',
   settings: '设置',
 };
 
@@ -2456,6 +2547,7 @@ function switchTab(name) {
   if (titleEl) titleEl.textContent = TAB_TITLES[name] || 'MeshNote';
   closeMobileRail();
   if (name === 'settings' && !settingsState.loaded) loadSettings();
+  if (name === 'totp') totpInit();
 }
 
 function openMobileRail() {
@@ -4376,6 +4468,263 @@ refreshAll().then(() => {
   }
 });
 connectWs();
+
+// ---- 2FA / TOTP Authenticator ----
+const totpState = {
+  initialized: false,
+  unlocked: false,
+  entries: [],
+  codes: {},
+  editingId: null,
+  timer: null,
+};
+
+async function totpInit() {
+  if (totpState.timer) return;
+  try {
+    const status = await api('/api/totp/vault/status');
+    if (!status.configured) {
+      document.getElementById('totp-vault-setup').style.display = '';
+      document.getElementById('totp-vault-unlock').style.display = 'none';
+      document.getElementById('totp-main').style.display = 'none';
+    } else {
+      document.getElementById('totp-vault-setup').style.display = 'none';
+      totpState.unlocked = status.unlocked;
+      if (status.unlocked) {
+        document.getElementById('totp-vault-unlock').style.display = 'none';
+        document.getElementById('totp-main').style.display = '';
+        await totpLoadEntries();
+      } else {
+        document.getElementById('totp-vault-unlock').style.display = '';
+        document.getElementById('totp-main').style.display = 'none';
+      }
+    }
+    totpState.initialized = true;
+  } catch(e) { console.error('totpInit', e); }
+  // Start polling codes every 5s
+  totpState.timer = setInterval(totpRefreshCodes, 5000);
+  totpRefreshCodes();
+}
+
+async function totpDoSetup() {
+  const p1 = document.getElementById('totp-setup-pass').value;
+  const p2 = document.getElementById('totp-setup-pass2').value;
+  const errEl = document.getElementById('totp-setup-error');
+  errEl.style.display = 'none';
+  if (p1.length < 6) { errEl.textContent = '口令至少 6 个字符'; errEl.style.display = ''; return; }
+  if (p1 !== p2) { errEl.textContent = '两次输入的口令不一致'; errEl.style.display = ''; return; }
+  try {
+    await api('/api/totp/vault/setup', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({passphrase: p1})
+    });
+    document.getElementById('totp-setup-pass').value = '';
+    document.getElementById('totp-setup-pass2').value = '';
+    totpState.unlocked = true;
+    document.getElementById('totp-vault-setup').style.display = 'none';
+    document.getElementById('totp-main').style.display = '';
+    await totpLoadEntries();
+    toast('保险库已创建并解锁');
+  } catch(e) { errEl.textContent = e.message || '设置失败'; errEl.style.display = ''; }
+}
+
+async function totpDoUnlock() {
+  const pass = document.getElementById('totp-unlock-pass').value;
+  const errEl = document.getElementById('totp-unlock-error');
+  errEl.style.display = 'none';
+  if (!pass) { errEl.textContent = '请输入口令'; errEl.style.display = ''; return; }
+  try {
+    await api('/api/totp/vault/unlock', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({passphrase: pass})
+    });
+    document.getElementById('totp-unlock-pass').value = '';
+    totpState.unlocked = true;
+    document.getElementById('totp-vault-unlock').style.display = 'none';
+    document.getElementById('totp-main').style.display = '';
+    await totpLoadEntries();
+  } catch(e) { errEl.textContent = e.message || '解锁失败'; errEl.style.display = ''; }
+}
+
+async function totpLock() {
+  try {
+    await api('/api/totp/vault/lock', {method: 'POST'});
+    totpState.unlocked = false;
+    totpState.entries = [];
+    totpState.codes = {};
+    document.getElementById('totp-main').style.display = 'none';
+    document.getElementById('totp-vault-unlock').style.display = '';
+    toast('保险库已锁定');
+  } catch(e) { toast('锁定失败：' + e.message); }
+}
+
+async function totpLoadEntries() {
+  try {
+    const data = await api('/api/totp/entries');
+    totpState.entries = data.entries || [];
+    document.getElementById('cnt-totp').textContent = totpState.entries.length;
+    totpRenderEntries();
+  } catch(e) { console.error('totpLoadEntries', e); }
+}
+
+function totpRenderEntries() {
+  const container = document.getElementById('totp-entries-body');
+  if (totpState.entries.length === 0) {
+    container.innerHTML = '<div class="muted" style="font-size:13px;text-align:center;padding:20px 0">暂无账号，请添加</div>';
+    return;
+  }
+  let html = '<div class="table-wrap"><table><thead><tr><th>站点</th><th>账号</th><th>验证码</th><th>倒计时</th><th>密码</th><th>操作</th></tr></thead><tbody>';
+  for (const e of totpState.entries) {
+    const code = totpState.codes[e.id] || '——';
+    const issuer = esc(e.issuer || '-');
+    const account = esc(e.account || '-');
+    html += '<tr id="totp-row-' + esc(e.id) + '">';
+    html += '<td>' + issuer + '</td>';
+    html += '<td>' + account + '</td>';
+    html += '<td><span id="totp-code-' + esc(e.id) + '" class="mono" style="font-size:18px;font-weight:600;letter-spacing:2px">' + esc(code) + '</span></td>';
+    html += '<td><span id="totp-remain-' + esc(e.id) + '" class="muted mono" style="font-size:12px">-</span></td>';
+    html += '<td>' + (e.password_masked ? '<span id="totp-pw-' + esc(e.id) + '" class="muted">' + esc(e.password_masked) + '</span>' : '-') + '</td>';
+    html += '<td style="white-space:nowrap">';
+    html += '<button type="button" class="btn sm ghost" onclick="totpCopyCode(\'' + esc(e.id) + '\')" title="复制验证码">📋</button> ';
+    html += '<button type="button" class="btn sm ghost" onclick="totpEditEntry(\'' + esc(e.id) + '\')" title="编辑">✏️</button> ';
+    html += '<button type="button" class="btn sm danger ghost" onclick="totpDeleteEntry(\'' + esc(e.id) + '\')" title="删除">🗑</button>';
+    html += '</td></tr>';
+  }
+  html += '</tbody></table></div>';
+  container.innerHTML = html;
+}
+
+async function totpRefreshCodes() {
+  if (!totpState.unlocked || totpState.entries.length === 0) return;
+  for (const e of totpState.entries) {
+    try {
+      const data = await api('/api/totp/entries/' + encodeURIComponent(e.id) + '/code');
+      totpState.codes[e.id] = data.code;
+      const codeEl = document.getElementById('totp-code-' + e.id);
+      const remainEl = document.getElementById('totp-remain-' + e.id);
+      if (codeEl) codeEl.textContent = data.code;
+      if (remainEl) remainEl.textContent = data.period_remaining + 's / ' + data.period + 's';
+    } catch(e) { /* entry may have been deleted */ }
+  }
+}
+
+async function totpCopyCode(id) {
+  const code = totpState.codes[id];
+  if (!code) { toast('验证码尚未加载'); return; }
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(code);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = code;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    toast('验证码已复制：' + code);
+  } catch(e) { toast('复制失败'); }
+}
+
+function totpTryParseUri(val) {
+  if (!val.startsWith('otpauth://')) return;
+  try {
+    const url = new URL(val.replace('otpauth://', 'http://'));
+    const path = decodeURIComponent(url.pathname);
+    const secret = url.searchParams.get('secret') || '';
+    const issuer = url.searchParams.get('issuer') || '';
+    let account = path.replace(/^\//, '');
+    let parsedIssuer = issuer;
+    if (account.includes(':')) {
+      const parts = account.split(':');
+      parsedIssuer = parsedIssuer || parts[0];
+      account = parts.slice(1).join(':');
+    }
+    if (parsedIssuer) document.getElementById('totp-add-issuer').value = parsedIssuer;
+    if (account) document.getElementById('totp-add-account').value = account;
+    if (secret) document.getElementById('totp-add-secret').value = secret;
+  } catch(e) { /* invalid URI, ignore */ }
+}
+
+async function totpSubmitEntry() {
+  const errEl = document.getElementById('totp-add-error');
+  errEl.style.display = 'none';
+  let issuer = document.getElementById('totp-add-issuer').value.trim();
+  let account = document.getElementById('totp-add-account').value.trim();
+  let secret = document.getElementById('totp-add-secret').value.trim();
+  let password = document.getElementById('totp-add-password').value;
+
+  if (secret.startsWith('otpauth://')) {
+    totpTryParseUri(secret);
+    issuer = document.getElementById('totp-add-issuer').value.trim();
+    account = document.getElementById('totp-add-account').value.trim();
+    secret = document.getElementById('totp-add-secret').value.trim();
+  }
+
+  if (!secret) { errEl.textContent = '请输入密钥或 otpauth 链接'; errEl.style.display = ''; return; }
+
+  const body = { issuer: issuer || undefined, account: account || undefined, secret, password: password || undefined };
+
+  try {
+    if (totpState.editingId) {
+      await api('/api/totp/entries/' + encodeURIComponent(totpState.editingId), {
+        method: 'PUT',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+      });
+      toast('账号已更新');
+    } else {
+      await api('/api/totp/entries', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+      });
+      toast('账号已添加');
+    }
+    totpCancelEdit();
+    await totpLoadEntries();
+    totpRefreshCodes();
+  } catch(e) { errEl.textContent = e.message || '操作失败'; errEl.style.display = ''; }
+}
+
+function totpEditEntry(id) {
+  const entry = totpState.entries.find(e => e.id === id);
+  if (!entry) return;
+  totpState.editingId = id;
+  document.getElementById('totp-form-title').textContent = '编辑账号';
+  document.getElementById('totp-add-issuer').value = entry.issuer || '';
+  document.getElementById('totp-add-account').value = entry.account || '';
+  document.getElementById('totp-add-secret').value = '';
+  document.getElementById('totp-add-password').value = '';
+  document.getElementById('totp-add-btn').textContent = '保存';
+  document.getElementById('totp-cancel-btn').style.display = '';
+}
+
+function totpCancelEdit() {
+  totpState.editingId = null;
+  document.getElementById('totp-form-title').textContent = '添加账号';
+  document.getElementById('totp-add-issuer').value = '';
+  document.getElementById('totp-add-account').value = '';
+  document.getElementById('totp-add-secret').value = '';
+  document.getElementById('totp-add-password').value = '';
+  document.getElementById('totp-add-error').style.display = 'none';
+  document.getElementById('totp-add-btn').textContent = '添加';
+  document.getElementById('totp-cancel-btn').style.display = 'none';
+}
+
+async function totpDeleteEntry(id) {
+  if (!confirm('确定要删除该账号？此操作不可恢复。')) return;
+  try {
+    await api('/api/totp/entries/' + encodeURIComponent(id), {method: 'DELETE'});
+    toast('账号已删除');
+    await totpLoadEntries();
+  } catch(e) { toast('删除失败：' + e.message); }
+}
+
 </script>
 </body>
 </html>

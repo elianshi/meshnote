@@ -14,6 +14,9 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::sync::Mutex;
+use crate::db::TotpEntryRow;
+use crate::totp;
 use tower_http::cors::CorsLayer;
 
 #[derive(Clone)]
@@ -23,6 +26,8 @@ pub struct AppState {
     pub updater: Arc<UpdateManager>,
     pub github: Arc<GithubReleaseService>,
     pub http_port: u16,
+    pub vault_key: Arc<Mutex<Option<[u8; 32]>>>,
+    pub vault_fail_count: Arc<Mutex<u32>>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -63,6 +68,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/chain/blocks", get(get_chain_blocks))
         .route("/api/chain/block/:hash", get(get_chain_block))
         .route("/api/chain/rollback", post(rollback_chain))
+        .route("/api/totp/vault/setup", post(totp_vault_setup))
+        .route("/api/totp/vault/unlock", post(totp_vault_unlock))
+        .route("/api/totp/vault/lock", post(totp_vault_lock))
+        .route("/api/totp/vault/status", get(totp_vault_status))
+        .route("/api/totp/entries", get(totp_list_entries).post(totp_create_entry))
+        .route("/api/totp/entries/:id", put(totp_update_entry).delete(totp_delete_entry))
+        .route("/api/totp/entries/:id/code", get(totp_get_code))
         .route("/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(CorsLayer::permissive())
@@ -1262,6 +1274,399 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TOTP Authenticator / Vault
+// ---------------------------------------------------------------------------
+
+fn totp_error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "ok": false, "error": message })),
+    )
+        .into_response()
+}
+
+fn totp_mask_secret(secret_b64: &str) -> String {
+    // Show only last 4 chars of the decoded secret
+    if let Ok(bytes) = totp::b64_decode(secret_b64) {
+        let raw = totp::base32_decode(String::from_utf8_lossy(&bytes).as_ref())
+            .unwrap_or(bytes);
+        if raw.len() > 4 {
+            let tail: String = raw[raw.len()-4..].iter().map(|b| *b as char).collect();
+            format!("****{}", tail)
+        } else {
+            "****".to_string()
+        }
+    } else {
+        "****".to_string()
+    }
+}
+
+#[derive(Deserialize)]
+struct VaultSetupReq {
+    passphrase: String,
+}
+
+async fn totp_vault_setup(
+    State(state): State<AppState>,
+    Json(req): Json<VaultSetupReq>,
+) -> Response {
+    if req.passphrase.len() < 6 {
+        return totp_error(StatusCode::BAD_REQUEST, "保险库口令至少 6 个字符");
+    }
+    let db = state.workspace.db();
+    if db.vault_meta_exists() {
+        return totp_error(StatusCode::CONFLICT, "保险库已设置，请使用解锁接口");
+    }
+
+    use rand::RngCore;
+    let mut salt_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut salt_bytes);
+    let salt_b64 = totp::b64_encode(&salt_bytes);
+
+    let key = match totp::derive_vault_key(&req.passphrase, &salt_bytes) {
+        Ok(k) => k,
+        Err(_) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "口令派生失败"),
+    };
+
+    // Verifier: encrypt a known string to confirm correct passphrase on unlock
+    let verifier_plain = b"meshnote-vault-v1";
+    let verifier_enc = match totp::vault_encrypt(&key, verifier_plain) {
+        Ok(v) => totp::b64_encode(&v),
+        Err(_) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "验证器生成失败"),
+    };
+
+    if let Err(e) = db.vault_meta_set(&salt_b64, &verifier_enc) {
+        return totp_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("保存保险库失败：{}", e));
+    }
+
+    // Set the key in memory (auto-unlock after setup)
+    *state.vault_key.lock().unwrap() = Some(key);
+    *state.vault_fail_count.lock().unwrap() = 0;
+
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct VaultUnlockReq {
+    passphrase: String,
+}
+
+async fn totp_vault_unlock(
+    State(state): State<AppState>,
+    Json(req): Json<VaultUnlockReq>,
+) -> Response {
+    let db = state.workspace.db();
+    let Some((salt_b64, verifier_enc, _)) = db.vault_meta_get() else {
+        return totp_error(StatusCode::NOT_FOUND, "保险库尚未设置");
+    };
+
+    // Simple backoff: 3 failures → 1 second delay
+    let fail_count = *state.vault_fail_count.lock().unwrap();
+    if fail_count >= 3 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+
+    let salt_bytes = match totp::b64_decode(&salt_b64) {
+        Ok(s) => s,
+        Err(_) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "salt 解码失败"),
+    };
+
+    let key = match totp::derive_vault_key(&req.passphrase, &salt_bytes) {
+        Ok(k) => k,
+        Err(_) => {
+            *state.vault_fail_count.lock().unwrap() += 1;
+            return totp_error(StatusCode::UNAUTHORIZED, "保险库口令错误");
+        }
+    };
+
+    // Verify: decrypt the verifier and check content
+    match totp::vault_decrypt(&key, &totp::b64_decode(&verifier_enc).unwrap_or_default()) {
+        Ok(plain) if plain == b"meshnote-vault-v1".to_vec() => {
+            *state.vault_key.lock().unwrap() = Some(key);
+            *state.vault_fail_count.lock().unwrap() = 0;
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        _ => {
+            *state.vault_fail_count.lock().unwrap() += 1;
+            totp_error(StatusCode::UNAUTHORIZED, "保险库口令错误")
+        }
+    }
+}
+
+async fn totp_vault_lock(State(state): State<AppState>) -> Response {
+    *state.vault_key.lock().unwrap() = None;
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn totp_vault_status(State(state): State<AppState>) -> Response {
+    let db = state.workspace.db();
+    let configured = db.vault_meta_exists();
+    let unlocked = state.vault_key.lock().unwrap().is_some();
+    Json(serde_json::json!({
+        "configured": configured,
+        "unlocked": unlocked,
+    }))
+    .into_response()
+}
+
+fn get_vault_key(state: &AppState) -> Result<[u8; 32], Response> {
+    let guard = state.vault_key.lock().unwrap();
+    match *guard {
+        Some(key) => Ok(key),
+        None => Err(totp_error(StatusCode::UNAUTHORIZED, "保险库未解锁")),
+    }
+}
+
+fn totp_entry_view(row: &TotpEntryRow) -> serde_json::Value {
+    serde_json::json!({
+        "id": row.id,
+        "issuer": row.issuer,
+        "account": row.account,
+        "secret_masked": totp_mask_secret(&row.secret_enc),
+        "password_masked": row.password_enc.as_ref().map(|_| "••••••"),
+        "digits": row.digits,
+        "period": row.period,
+        "algorithm": row.algorithm,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    })
+}
+
+#[derive(Deserialize)]
+struct TotpCreateReq {
+    issuer: Option<String>,
+    account: Option<String>,
+    password: Option<String>,
+    secret: Option<String>,
+    otpauth_uri: Option<String>,
+    digits: Option<u32>,
+    period: Option<u32>,
+    algorithm: Option<String>,
+}
+
+async fn totp_list_entries(State(state): State<AppState>) -> Response {
+    if let Err(resp) = get_vault_key(&state) { return resp; }
+    let db = state.workspace.db();
+    let entries = match db.totp_list() {
+        Ok(e) => e,
+        Err(e) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}", e)),
+    };
+    let views: Vec<serde_json::Value> = entries.iter().map(totp_entry_view).collect();
+    Json(serde_json::json!({ "entries": views })).into_response()
+}
+
+async fn totp_create_entry(
+    State(state): State<AppState>,
+    Json(req): Json<TotpCreateReq>,
+) -> Response {
+    let key = match get_vault_key(&state) { Ok(k) => k, Err(resp) => return resp };
+
+    let (issuer, account, secret_b32, digits, period, algorithm, password) =
+        if let Some(ref uri) = req.otpauth_uri {
+            match totp::parse_otpauth_uri(uri) {
+                Ok(params) => {
+                    let iss = params.issuer.or(req.issuer.clone());
+                    let acct = if params.label.is_empty() { req.account.clone() } else { Some(params.label.clone()) };
+                    let dig = params.digits.or(req.digits).unwrap_or(6);
+                    let per = params.period.or(req.period).unwrap_or(30);
+                    let algo = params.algorithm.unwrap_or(totp::TotpAlgorithm::Sha1);
+                    (iss, acct, params.secret, dig, per, algo, req.password.clone())
+                }
+                Err(e) => return totp_error(StatusCode::BAD_REQUEST, &format!("otpauth URI 解析失败：{}", e)),
+            }
+        } else if let Some(ref sec) = req.secret {
+            (req.issuer.clone(), req.account.clone(), sec.clone(), req.digits.unwrap_or(6), req.period.unwrap_or(30), req.algorithm.as_deref().and_then(|a| totp::TotpAlgorithm::from_str(a).ok()).unwrap_or(totp::TotpAlgorithm::Sha1), req.password.clone())
+        } else {
+            return totp_error(StatusCode::BAD_REQUEST, "必须提供 secret 或 otpauth_uri");
+        };
+
+    // Validate base32
+    if totp::base32_decode(&secret_b32).is_err() {
+        return totp_error(StatusCode::BAD_REQUEST, "secret 不是有效的 Base32 编码");
+    }
+
+    let algo_str = match algorithm {
+        totp::TotpAlgorithm::Sha1 => "SHA1",
+        totp::TotpAlgorithm::Sha256 => "SHA256",
+        totp::TotpAlgorithm::Sha512 => "SHA512",
+    };
+
+    // Encrypt secret
+    let secret_enc = match totp::encrypt_string(&key, &secret_b32) {
+        Ok(s) => s,
+        Err(_) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "加密失败"),
+    };
+
+    // Encrypt password if provided
+    let password_enc = if let Some(ref pw) = password {
+        match totp::encrypt_string(&key, pw) {
+            Ok(p) => Some(p),
+            Err(_) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "密码加密失败"),
+        }
+    } else {
+        None
+    };
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    let row = TotpEntryRow {
+        id: id.clone(),
+        issuer,
+        account,
+        password_enc,
+        secret_enc,
+        digits: digits as i64,
+        period: period as i64,
+        algorithm: algo_str.to_string(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+
+    let db = state.workspace.db();
+    if let Err(e) = db.totp_insert(&row) {
+        return totp_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}", e));
+    }
+
+    Json(serde_json::json!({ "ok": true, "entry": totp_entry_view(&row) })).into_response()
+}
+
+async fn totp_update_entry(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<TotpCreateReq>,
+) -> Response {
+    let key = match get_vault_key(&state) { Ok(k) => k, Err(resp) => return resp };
+
+    let db = state.workspace.db();
+    let mut row = match db.totp_get(&id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return totp_error(StatusCode::NOT_FOUND, "条目不存在"),
+        Err(e) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}", e)),
+    };
+
+    // Handle otpauth URI update
+    if let Some(ref uri) = req.otpauth_uri {
+        match totp::parse_otpauth_uri(uri) {
+            Ok(params) => {
+                if let Some(iss) = params.issuer { row.issuer = Some(iss); }
+                if !params.label.is_empty() { row.account = Some(params.label); }
+                row.digits = params.digits.unwrap_or(row.digits as u32) as i64;
+                row.period = params.period.unwrap_or(row.period as u32) as i64;
+                if let Some(algo) = params.algorithm {
+                    row.algorithm = match algo {
+                        totp::TotpAlgorithm::Sha1 => "SHA1".to_string(),
+                        totp::TotpAlgorithm::Sha256 => "SHA256".to_string(),
+                        totp::TotpAlgorithm::Sha512 => "SHA512".to_string(),
+                    };
+                }
+                // Update secret
+                if totp::base32_decode(&params.secret).is_err() {
+                    return totp_error(StatusCode::BAD_REQUEST, "otpauth URI 中的 secret 无效");
+                }
+                match totp::encrypt_string(&key, &params.secret) {
+                    Ok(enc) => row.secret_enc = enc,
+                    Err(_) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "加密失败"),
+                }
+            }
+            Err(e) => return totp_error(StatusCode::BAD_REQUEST, &format!("otpauth URI 解析失败：{}", e)),
+        }
+    }
+
+    if let Some(iss) = req.issuer { row.issuer = if iss.is_empty() { None } else { Some(iss) }; }
+    if let Some(acct) = req.account { row.account = if acct.is_empty() { None } else { Some(acct) }; }
+    if let Some(sec) = req.secret {
+        if totp::base32_decode(&sec).is_err() {
+            return totp_error(StatusCode::BAD_REQUEST, "secret 不是有效的 Base32 编码");
+        }
+        match totp::encrypt_string(&key, &sec) {
+            Ok(enc) => row.secret_enc = enc,
+            Err(_) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "加密失败"),
+        }
+    }
+    if let Some(pw) = req.password {
+        if pw.is_empty() {
+            row.password_enc = None;
+        } else {
+            match totp::encrypt_string(&key, &pw) {
+                Ok(enc) => row.password_enc = Some(enc),
+                Err(_) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "密码加密失败"),
+            }
+        }
+    }
+    if let Some(d) = req.digits { row.digits = d as i64; }
+    if let Some(p) = req.period { row.period = p as i64; }
+
+    row.updated_at = chrono::Utc::now().to_rfc3339();
+
+    if let Err(e) = db.totp_update(&row) {
+        return totp_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}", e));
+    }
+
+    Json(serde_json::json!({ "ok": true, "entry": totp_entry_view(&row) })).into_response()
+}
+
+async fn totp_delete_entry(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = get_vault_key(&state) { return resp; }
+    let db = state.workspace.db();
+    match db.totp_delete(&id) {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => totp_error(StatusCode::NOT_FOUND, "条目不存在"),
+        Err(e) => totp_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}", e)),
+    }
+}
+
+async fn totp_get_code(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let key = match get_vault_key(&state) { Ok(k) => k, Err(resp) => return resp };
+    let db = state.workspace.db();
+    let row = match db.totp_get(&id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return totp_error(StatusCode::NOT_FOUND, "条目不存在"),
+        Err(e) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}", e)),
+    };
+
+    let secret_b32 = match totp::decrypt_string(&key, &row.secret_enc) {
+        Ok(s) => s,
+        Err(_) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "解密失败，请检查保险库口令"),
+    };
+
+    let secret_bytes = match totp::base32_decode(&secret_b32) {
+        Ok(b) => b,
+        Err(e) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("密钥格式错误：{}", e)),
+    };
+
+    let algo = match totp::TotpAlgorithm::from_str(&row.algorithm) {
+        Ok(a) => a,
+        Err(e) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}", e)),
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let period = row.period.max(1) as u32;
+    let digits = row.digits.max(6) as u32;
+
+    match totp::totp_generate(&secret_bytes, now, period, digits, algo) {
+        Ok(code) => {
+            let remaining = totp::totp_period_remaining(now, period);
+            Json(serde_json::json!({
+                "code": code,
+                "period_remaining": remaining,
+                "period": period,
+            }))
+            .into_response()
+        }
+        Err(e) => totp_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}", e)),
     }
 }
 
