@@ -238,21 +238,21 @@ impl P2pEngine {
             .values()
             .cloned()
             .map(|mut p| {
-                if now - p.last_seen_ms > 25_000 && p.status == "online" {
-                    p.status = "stale".to_string();
-                }
-                // A failed sync must stay visible even while beacons still mark the
-                // peer online; a successful sync clears the recorded error.
+                // A failed latest sync dominates: show sync-error even if the peer has
+                // also gone stale, so a peer that has been down >25s still reads as failed
+                // instead of merely stale. A successful sync clears the recorded error.
                 if let Some(o) = outcomes.get(&p.node_id).filter(|o| !o.ok) {
                     p.last_error = Some(o.error.clone().unwrap_or_else(|| "同步失败".into()));
-                    if p.status == "online" {
-                        p.status = "sync-error".to_string();
-                    }
+                    p.status = "sync-error".to_string();
                 } else if p.last_error.is_some() {
                     p.last_error = None;
                     if p.status == "sync-error" {
                         p.status = "online".to_string();
                     }
+                }
+                // Staleness applies only to peers with no failure to report.
+                if p.status == "online" && now - p.last_seen_ms > 25_000 {
+                    p.status = "stale".to_string();
                 }
                 p
             })
@@ -1633,4 +1633,116 @@ async fn recv_wire(stream: &mut TcpStream, cipher: &mut SessionCipher) -> Result
     stream.read_exact(&mut enc).await?;
     let plain = cipher.decrypt(&enc)?;
     Ok(serde_json::from_slice(&plain)?)
+}
+
+#[cfg(test)]
+mod stale_priority_tests {
+    use super::*;
+    use crate::config::{current_platform_tag, RuntimeConfig};
+    use crate::crypto::{cluster_id, NodeKeypair};
+    use tempfile::TempDir;
+
+    fn make_engine_config(dir: &TempDir) -> RuntimeConfig {
+        let data_dir = dir.path().to_path_buf();
+        let meta_dir = data_dir.join(".meshnote");
+        let shared_dir = data_dir.join("shared");
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+        let kp = NodeKeypair::generate();
+        RuntimeConfig {
+            node_id: "node-prio".to_string(),
+            node_name: "PrioNode".to_string(),
+            os_name: "linux".to_string(),
+            platform: current_platform_tag(),
+            app_version: "0.4.3".to_string(),
+            auto_update: true,
+            github_repo: "offline/test-repo".to_string(),
+            chain_id: "main".to_string(),
+            node_pubkey: kp.pubkey_hex,
+            node_secret_hex: kp.secret_hex,
+            secret: "room-prio".to_string(),
+            cluster_id: cluster_id("room-prio"),
+            settings_file: meta_dir.join("settings.json"),
+            data_dir,
+            meta_dir,
+            shared_dir,
+            http_bind: "127.0.0.1".to_string(),
+            http_port: 0,
+            p2p_port: 0,
+            discovery_port: 47777,
+            no_discovery: true,
+            initial_peers: vec![],
+            wait_bind: false,
+            cli_locked: Vec::new(),
+            self_binary_override: None,
+            skip_process_exit_on_update: true,
+        }
+    }
+
+    /// A peer unseen for >25s would normally flip to stale. When its latest sync also
+    /// failed, list_peers() must report sync-error, not stale, so a peer that has been
+    /// down long enough to look stale still surfaces as failed. Lives here (a unit test
+    /// in the same module) so it can seed the private peers_by_id / sync_outcomes
+    /// directly, with no test-only public method or feature gate.
+    #[tokio::test]
+    async fn sync_error_takes_priority_over_stale() {
+        let dir = TempDir::new().unwrap();
+        let config = make_engine_config(&dir);
+        let workspace = WorkspaceManager::open(config).unwrap();
+        let updater = UpdateManager::open(&workspace.config).unwrap();
+        let engine = P2pEngine::new(workspace, updater);
+
+        let addr = "127.0.0.1:9";
+        let node_id = "prio-peer";
+        let now = Utc::now().timestamp_millis();
+        {
+            let mut map = engine.peers_by_id.write().await;
+            map.insert(
+                node_id.to_string(),
+                PeerInfo {
+                    node_id: node_id.to_string(),
+                    node_name: node_id.to_string(),
+                    os_name: String::new(),
+                    platform: String::new(),
+                    app_version: String::new(),
+                    chain_id: String::new(),
+                    chain_height: 0,
+                    node_pubkey: String::new(),
+                    addr: addr.to_string(),
+                    p2p_port: 1,
+                    http_port: 0,
+                    status: "online".to_string(),
+                    discovered_via: "manual".to_string(),
+                    last_seen_ms: now - 60_000,
+                    last_sync_ms: None,
+                    last_error: None,
+                },
+            );
+        }
+        engine
+            .record_sync_outcome(
+                addr,
+                SyncOutcome {
+                    ok: false,
+                    peer_node_id: Some(node_id.to_string()),
+                    error: Some("连接超时（boom）".to_string()),
+                },
+            )
+            .await;
+
+        let peers = engine.list_peers().await;
+        let row = peers
+            .iter()
+            .find(|p| p.node_id == node_id)
+            .expect("seeded peer must appear in the peer list");
+        assert_eq!(
+            row.status, "sync-error",
+            "a peer >25s unseen with a failed sync must read sync-error, not stale"
+        );
+        assert!(
+            row.last_error.as_deref().unwrap_or("").contains("超时"),
+            "peer row must show the failure reason, got: {:?}",
+            row.last_error
+        );
+    }
 }
