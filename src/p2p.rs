@@ -1103,6 +1103,25 @@ impl P2pEngine {
             .await
     }
 
+    /// Blobs up to INLINE_BLOB_LIMIT also live in SQLite, so `has_blob()` can be true while the
+    /// blob file is gone (crash before the directory entry is durable, meta dir cleaned). Anything
+    /// that needs a real file on disk materialises the inline copy first, which also heals the
+    /// missing file for every later reader.
+    async fn ensure_blob_on_disk(&self, hash: &str, blob_path: &Path) -> Result<()> {
+        if blob_path.is_file() {
+            return Ok(());
+        }
+        let bytes = {
+            let dag = self.workspace.dag.read().await;
+            dag.read_blob_bytes(hash)?
+        };
+        if let Some(parent) = blob_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(blob_path, &bytes)?;
+        Ok(())
+    }
+
     async fn push_blob(
         &self,
         stream: &mut TcpStream,
@@ -1116,6 +1135,7 @@ impl P2pEngine {
             }
             dag.blob_path(hash)
         };
+        self.ensure_blob_on_disk(hash, &blob_path).await?;
         let total_size = fs::metadata(&blob_path)?.len();
         send_wire(
             stream,
@@ -1163,6 +1183,7 @@ impl P2pEngine {
             return Ok(());
         };
 
+        self.ensure_blob_on_disk(hash, &path).await?;
         let total_size = fs::metadata(&path)?.len();
         send_wire(
             stream,
