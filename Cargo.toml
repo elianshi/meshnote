@@ -1,6 +1,6 @@
 [package]
 name = "meshnote"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "Cross-platform LAN P2P shared files & memos system with immutable DAG change nodes"
 
