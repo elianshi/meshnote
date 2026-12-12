@@ -33,6 +33,11 @@ pub enum WorkspaceEvent {
         peer_name: String,
         new_nodes: usize,
     },
+    /// One or more peers failed their last sync; surfaced to the UI so failures are
+    /// visible instead of log-only.
+    SyncFailed {
+        failures: Vec<(String, String)>,
+    },
     UpdateStatusChanged {
         state: String,
         version: Option<String>,

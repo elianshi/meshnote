@@ -27,6 +27,19 @@ const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 88);
 const MAX_HANDSHAKE_FRAME: usize = 64 * 1024;
 const MAX_WIRE_FRAME: usize = 16 * 1024 * 1024;
 const BLOB_CHUNK_SIZE: usize = 256 * 1024;
+/// Overall wall-clock budget for one outbound sync session. Anything that outlives it
+/// (a peer that accepts but never writes, a stalled transfer) is treated as a failed
+/// sync so the address can never wedge the auto-sync loop or leak its lock entry.
+/// Tests override this via MESHNOTE_SYNC_TIMEOUT_SECS.
+const SYNC_SESSION_TIMEOUT_DEFAULT: Duration = Duration::from_secs(60);
+
+fn sync_session_timeout() -> Duration {
+    std::env::var("MESHNOTE_SYNC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(SYNC_SESSION_TIMEOUT_DEFAULT)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
@@ -46,6 +59,37 @@ pub struct PeerInfo {
     pub last_seen_ms: i64,
     pub last_sync_ms: Option<i64>,
     pub last_error: Option<String>,
+}
+
+/// Result of one sync attempt against a single address, kept so the failure is visible
+/// in the UI instead of only in debug logs.
+#[derive(Debug, Clone)]
+struct SyncOutcome {
+    ok: bool,
+    /// Peer node_id when the session got far enough to learn it; None for connection
+    /// and handshake failures, which are recorded against the address instead.
+    peer_node_id: Option<String>,
+    error: Option<String>,
+}
+
+/// Map a sync failure to a user-facing reason. Auth/cluster mismatches must stay
+/// distinguishable from plain connectivity problems ("连不上" vs "口令或房间不匹配").
+fn classify_sync_error(err: &anyhow::Error) -> String {
+    let msg = format!("{:#}", err);
+    let lower = msg.to_lowercase();
+    if lower.contains("authentication")
+        || lower.contains("hmac")
+        || lower.contains("cluster mismatch")
+        || lower.contains("connected to self")
+        || lower.contains("refused handshake")
+        || lower.contains("aead")
+    {
+        format!("认证失败：房间口令或 cluster 不匹配（{}）", msg)
+    } else if msg.contains("timed out") {
+        format!("连接超时（{}）", msg)
+    } else {
+        format!("连接失败：{}", msg)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +156,12 @@ struct HandshakeAck {
     http_port: u16,
     nonce: [u8; 32],
     hmac: String,
+    /// Set when the peer refuses the handshake (cluster mismatch, bad hmac, self
+    /// connection). Older peers simply omit it; the refusing side sends this frame
+    /// instead of a valid ack so the initiator can tell an auth mismatch apart from
+    /// a plain connectivity failure instead of reading a bare EOF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +197,9 @@ pub struct P2pEngine {
     peers_by_id: RwLock<HashMap<String, PeerInfo>>,
     manual_addrs: RwLock<HashSet<String>>,
     sync_locks: Mutex<HashSet<String>>,
+    /// Latest sync attempt per peer node_id and per address (keyed "addr:<addr>"),
+    /// surfaced through list_peers() so failures show up in the UI.
+    sync_outcomes: RwLock<HashMap<String, SyncOutcome>>,
 }
 
 impl P2pEngine {
@@ -166,6 +219,7 @@ impl P2pEngine {
             peers_by_id: RwLock::new(HashMap::new()),
             manual_addrs: RwLock::new(initial_manual),
             sync_locks: Mutex::new(HashSet::new()),
+            sync_outcomes: RwLock::new(HashMap::new()),
         })
     }
 
@@ -175,6 +229,8 @@ impl P2pEngine {
 
     pub async fn list_peers(&self) -> Vec<PeerInfo> {
         let now = Utc::now().timestamp_millis();
+        let outcomes = self.sync_outcomes.read().await;
+        let manual_addrs = self.manual_addrs.read().await;
         let mut peers: Vec<PeerInfo> = self
             .peers_by_id
             .read()
@@ -185,11 +241,75 @@ impl P2pEngine {
                 if now - p.last_seen_ms > 25_000 && p.status == "online" {
                     p.status = "stale".to_string();
                 }
+                // A failed sync must stay visible even while beacons still mark the
+                // peer online; a successful sync clears the recorded error.
+                if let Some(o) = outcomes.get(&p.node_id).filter(|o| !o.ok) {
+                    p.last_error = Some(o.error.clone().unwrap_or_else(|| "同步失败".into()));
+                    if p.status == "online" {
+                        p.status = "sync-error".to_string();
+                    }
+                } else if p.last_error.is_some() {
+                    p.last_error = None;
+                    if p.status == "sync-error" {
+                        p.status = "online".to_string();
+                    }
+                }
                 p
             })
             .collect();
+        // A manually-added peer that never completed a handshake has no peers_by_id
+        // entry, yet its failure must still be visible: surface addr-keyed outcomes
+        // as placeholder rows so the UI can show the reason.
+        for addr in manual_addrs.iter() {
+            if peers.iter().any(|p| p.addr == *addr) {
+                continue;
+            }
+            if let Some(o) = outcomes
+                .get(&format!("addr:{}", addr))
+                .filter(|o| !o.ok)
+            {
+                peers.push(PeerInfo {
+                    node_id: format!("addr:{}", addr),
+                    node_name: addr.clone(),
+                    os_name: String::new(),
+                    platform: String::new(),
+                    app_version: String::new(),
+                    chain_id: String::new(),
+                    chain_height: 0,
+                    node_pubkey: String::new(),
+                    addr: addr.clone(),
+                    p2p_port: 0,
+                    http_port: 0,
+                    status: "sync-error".to_string(),
+                    discovered_via: "manual".to_string(),
+                    last_seen_ms: 0,
+                    last_sync_ms: None,
+                    last_error: Some(
+                        o.error
+                            .clone()
+                            .unwrap_or_else(|| "同步失败".to_string()),
+                    ),
+                });
+            }
+        }
         peers.sort_by(|a, b| a.node_name.cmp(&b.node_name).then_with(|| a.addr.cmp(&b.addr)));
         peers
+    }
+
+    /// Record the result of one sync attempt. `peer_node_id` keys the outcome by peer;
+    /// without one (connection/handshake failure) it is recorded against the address so
+    /// manual-peer failures stay visible in the peer list.
+    async fn record_sync_outcome(&self, addr: &str, outcome: SyncOutcome) {
+        let mut map = self.sync_outcomes.write().await;
+        match &outcome.peer_node_id {
+            Some(id) => {
+                map.insert(id.clone(), outcome);
+            }
+            None => {
+                map.insert(format!("addr:{}", addr), outcome);
+            }
+        }
+        let _ = self.workspace.events_tx.send(WorkspaceEvent::PeersUpdated);
     }
 
     pub async fn add_manual_peer(self: &Arc<Self>, addr: String) -> Result<usize> {
@@ -446,7 +566,9 @@ impl P2pEngine {
         entry.http_port = http_port;
         entry.status = "online".to_string();
         entry.last_seen_ms = now;
-        entry.last_error = None;
+        // Keep last_error as-is: a peer that is discoverable again (beacon/inbound)
+        // but whose sync still fails must keep showing the failure reason; a
+        // successful sync clears it via record_sync_outcome + list_peers.
         let _ = self.workspace.db.upsert_peer_record(
             &entry.node_id,
             &entry.node_name,
@@ -478,13 +600,21 @@ impl P2pEngine {
         }
 
         let mut total_new = 0usize;
+        let mut failures: Vec<(String, String)> = Vec::new();
         for addr in addrs {
             match self.sync_with_addr(&addr, "auto").await {
                 Ok(n) => total_new += n,
                 Err(e) => {
+                    let reason = classify_sync_error(&e);
                     tracing::debug!("Sync with {} failed: {}", addr, e);
+                    failures.push((addr, reason));
                 }
             }
+        }
+        if !failures.is_empty() {
+            let _ = self.workspace.events_tx.send(WorkspaceEvent::SyncFailed {
+                failures,
+            });
         }
         total_new
     }
@@ -496,15 +626,72 @@ impl P2pEngine {
                 return Ok(0);
             }
         }
-        let res = self.sync_with_addr_inner(addr, via).await;
+        // Overall wall-clock bound for the whole session: a peer that accepts the TCP
+        // connection but never completes the handshake (or stalls mid-transfer) must
+        // not hang the sync task forever and wedge this address out of auto-sync.
+        // The lock entry is removed on every path, including the timeout.
+        let mut session_peer: Option<String> = None;
+        let timeout = sync_session_timeout();
+        let res = match tokio::time::timeout(
+            timeout,
+            self.sync_with_addr_inner(addr, via, &mut session_peer),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_elapsed) => Err(anyhow!(
+                "sync with {} timed out after {}s",
+                addr,
+                timeout.as_secs()
+            )),
+        };
         {
             let mut locks = self.sync_locks.lock().await;
             locks.remove(addr);
         }
+        // Record the outcome on the same path every caller sees: success clears any
+        // earlier error for this peer/address, failure stores a classified reason.
+        match &res {
+            Ok(_) => {
+                self.record_sync_outcome(
+                    addr,
+                    SyncOutcome {
+                        ok: true,
+                        peer_node_id: session_peer.clone(),
+                        error: None,
+                    },
+                )
+                .await;
+            }
+            Err(e) => {
+                let reason = classify_sync_error(e);
+                self.record_sync_outcome(
+                    addr,
+                    SyncOutcome {
+                        ok: false,
+                        peer_node_id: session_peer.clone(),
+                        error: Some(reason.clone()),
+                    },
+                )
+                .await;
+                tracing::warn!(
+                    "Sync with {} failed (via {}, peer {}): {}",
+                    addr,
+                    via,
+                    session_peer.as_deref().unwrap_or("unknown"),
+                    reason
+                );
+            }
+        }
         res
     }
 
-    async fn sync_with_addr_inner(&self, addr: &str, via: &str) -> Result<usize> {
+    async fn sync_with_addr_inner(
+        &self,
+        addr: &str,
+        via: &str,
+        session_peer: &mut Option<String>,
+    ) -> Result<usize> {
         let mut stream =
             tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
         let my_p2p_port = self.p2p_port().await;
@@ -531,6 +718,12 @@ impl P2pEngine {
         write_plain_json(&mut stream, &init).await?;
 
         let ack: HandshakeAck = read_plain_json(&mut stream).await?;
+        // A peer that refuses the handshake sends an error ack instead of a valid
+        // one; surface its reason so the failure reads as an auth/cluster mismatch
+        // rather than a bare EOF.
+        if let Some(reason) = ack.error {
+            return Err(anyhow!("peer refused handshake: {}", reason));
+        }
         if ack.cluster_id != cfg.cluster_id {
             return Err(anyhow!("cluster mismatch"));
         }
@@ -540,6 +733,7 @@ impl P2pEngine {
         if !verify_handshake(&cfg.secret, "server", &ack.nonce, &ack.node_id, &ack.hmac) {
             return Err(anyhow!("peer failed authentication"));
         }
+        *session_peer = Some(ack.node_id.clone());
 
         let mut cipher = SessionCipher::new(&cfg.secret, &client_nonce, &ack.nonce, true)?;
         let peer_ver = if ack.app_version.is_empty() {
@@ -573,6 +767,12 @@ impl P2pEngine {
             via,
         )
         .await;
+        // Reaching a verified peer means connectivity is fine; drop any stale
+        // connection-level error recorded for this address earlier.
+        {
+            let mut outcomes = self.sync_outcomes.write().await;
+            outcomes.remove(&format!("addr:{}", addr));
+        }
 
         // 1. Exchange sync chain block inventory
         send_wire(
@@ -710,7 +910,6 @@ impl P2pEngine {
             if let Some(p) = map.get_mut(&ack.node_id) {
                 p.last_sync_ms = Some(Utc::now().timestamp_millis());
                 p.status = "online".to_string();
-                p.last_error = None;
             }
         }
         if new_pulled > 0 {
@@ -835,14 +1034,37 @@ impl P2pEngine {
         let my_height = self.workspace.chain.read().await.head_height();
 
         let init: HandshakeInit = read_plain_json(&mut stream).await?;
-        if init.cluster_id != cfg.cluster_id {
-            return Err(anyhow!("cluster mismatch from {}", remote_addr));
-        }
-        if init.node_id == cfg.node_id {
-            return Err(anyhow!("self connection"));
-        }
-        if !verify_handshake(&cfg.secret, "client", &init.nonce, &init.node_id, &init.hmac) {
-            return Err(anyhow!("invalid handshake hmac from {}", remote_addr));
+        // On a refusal, send an error ack frame before closing so the initiator can
+        // distinguish "wrong room password / cluster" from a bare connectivity EOF.
+        let refusal = if init.cluster_id != cfg.cluster_id {
+            Some(format!("cluster mismatch from {}", remote_addr))
+        } else if init.node_id == cfg.node_id {
+            Some(format!("self connection from {}", remote_addr))
+        } else if !verify_handshake(&cfg.secret, "client", &init.nonce, &init.node_id, &init.hmac)
+        {
+            Some(format!("invalid handshake hmac from {}", remote_addr))
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            let err_ack = HandshakeAck {
+                cluster_id: cfg.cluster_id.clone(),
+                node_id: cfg.node_id.clone(),
+                node_name: String::new(),
+                os_name: String::new(),
+                platform: String::new(),
+                app_version: String::new(),
+                chain_id: String::new(),
+                chain_height: 0,
+                node_pubkey: String::new(),
+                p2p_port: 0,
+                http_port: 0,
+                nonce: [0u8; 32],
+                hmac: String::new(),
+                error: Some(reason),
+            };
+            let _ = write_plain_json(&mut stream, &err_ack).await;
+            return Err(anyhow!("handshake refused: see peer error ack"));
         }
 
         let mut server_nonce = [0u8; 32];
@@ -861,6 +1083,7 @@ impl P2pEngine {
             http_port: cfg.http_port,
             nonce: server_nonce,
             hmac: sign_handshake(&cfg.secret, "server", &server_nonce, &cfg.node_id),
+            error: None,
         };
         write_plain_json(&mut stream, &ack).await?;
 
@@ -1000,6 +1223,17 @@ impl P2pEngine {
                 p.status = "online".to_string();
             }
         }
+        // An inbound session completing end-to-end means this peer is reachable and
+        // authenticated; clear any recorded sync failure for it.
+        self.record_sync_outcome(
+            &peer_addr,
+            SyncOutcome {
+                ok: true,
+                peer_node_id: Some(init.node_id.clone()),
+                error: None,
+            },
+        )
+        .await;
         if total_pushed_in > 0 {
             let _ = self.workspace.events_tx.send(WorkspaceEvent::SyncCompleted {
                 peer_name: init.node_name.clone(),

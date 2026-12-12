@@ -1487,6 +1487,10 @@ dialog.modal::backdrop {
   opacity: 1;
   transform: translateY(0);
 }
+.toast.toast-error {
+  background: #7a2b2b;
+  border: 1px solid #b04545;
+}
 
 /* Responsive */
 @media (max-width: 900px) {
@@ -3630,7 +3634,10 @@ function renderPeers() {
       </td>
       <td class="mono">${esc(p.addr)}</td>
       <td><span class="badge">${esc(p.discovered_via)}</span></td>
-      <td><span class="badge ${p.status === 'online' ? 'ok' : ''}">${p.status === 'online' ? '在线' : esc(p.status)}</span></td>
+      <td>
+        <span class="badge ${p.status === 'online' ? 'ok' : p.status === 'sync-error' ? 'warn' : ''}">${p.status === 'online' ? '在线' : p.status === 'sync-error' ? '同步失败' : esc(p.status)}</span>
+        ${p.last_error ? `<div class="muted" style="font-size:12px;margin-top:4px;max-width:260px;word-break:break-all" title="${esc(p.last_error)}">${esc(p.last_error)}</div>` : ''}
+      </td>
       <td class="muted">${fmtTime(p.last_sync_ms || p.last_seen_ms)}</td>
     </tr>
   `).join('');
@@ -4029,7 +4036,16 @@ async function addManualPeer() {
     input.value = '';
     await refreshAll();
   } catch (e) {
-    showToast('连接对端失败：' + e.message);
+    // A failed manual connect must be loud, not log-only: show the server-side
+    // reason (auth mismatch vs connection failure) in a persistent toast.
+    const el = document.getElementById('toast');
+    el.textContent = '连接对端失败：' + e.message;
+    el.classList.remove('show');
+    void el.offsetWidth;
+    el.classList.add('show', 'toast-error');
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.remove('show', 'toast-error'), 8000);
+    await refreshAll();
   }
 }
 
@@ -4091,6 +4107,10 @@ function connectWs() {
         showToast(`已同步来自 ${msg.peer_name} 的 ${msg.new_nodes} 个变更节点`);
       } else if (msg.type === 'workspace_updated' && msg.conflicted) {
         showToast('收到并发变更，已保留分叉节点等待处理');
+      } else if (msg.type === 'sync_failed' && Array.isArray(msg.failures) && msg.failures.length) {
+        const first = msg.failures[0];
+        const more = msg.failures.length > 1 ? ` 等 ${msg.failures.length} 个对端` : '';
+        showToast(`同步失败：${first[0]} — ${first[1]}${more}`);
       } else if (msg.type === 'update_status_changed') {
         showToast(`版本更新状态：${msg.state}${msg.version ? ' (v' + msg.version + ')' : ''}`);
       }
@@ -4337,6 +4357,16 @@ async function saveSettings() {
 
 probeLocalService();
 setInterval(probeLocalService, 3000);
+
+// Closing or refreshing the page with unsaved memo edits must not silently discard
+// them: intercept beforeunload while the editor is dirty and let the browser show
+// its confirmation. Staying on the page keeps the textarea untouched.
+window.addEventListener('beforeunload', e => {
+  if (state.memoDirty) {
+    e.preventDefault();
+    e.returnValue = '有未保存的备忘录更改';
+  }
+});
 
 renderMemoPreview();
 refreshAll().then(() => {
