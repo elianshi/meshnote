@@ -975,3 +975,188 @@ async fn test_macos_one_click_deploy_zip_and_install_scripts() {
     assert!(html.contains("triggerHiddenDownload('/deploy/macos.zip')"));
     assert!(html.contains("fallbackCopyText"));
 }
+
+#[tokio::test]
+async fn test_inline_blob_materialization_when_file_missing() {
+    // Regression: small blobs (<= INLINE_BLOB_LIMIT) are stored inline in SQLite as
+    // well as on disk. If the blob file is lost (crash between write and fsync, meta
+    // dir cleaned) but the inline DB record survives, the shared file must still be
+    // materialisable from the inline copy instead of being permanently un-restorable.
+    let dir = TempDir::new().unwrap();
+    let cfg = make_test_config(&dir, "node-inline", "InlineNode", "linux", "room-inline", vec![]);
+    let node = start_node(cfg).await.unwrap();
+
+    let content = b"inline blob regression payload".to_vec();
+    assert!(content.len() <= meshnote::db::INLINE_BLOB_LIMIT);
+    node.workspace
+        .save_uploaded_file("inline-missing.txt", &content)
+        .await
+        .unwrap();
+
+    let shared_file = dir.path().join("shared").join("inline-missing.txt");
+    assert!(shared_file.is_file());
+    assert_eq!(fs::read(&shared_file).unwrap(), content);
+
+    // Locate the blob hash the chain references, then remove the blob file from disk
+    // while keeping the inline SQLite record intact.
+    let files = node.workspace.list_files().await;
+    let fv = files.iter().find(|f| f.rel_path == "inline-missing.txt").unwrap();
+    let blob_hash = fv.blob_hash.clone().expect("file tx must carry a blob hash");
+    let blob_file = node.workspace.dag.read().await.blob_path(&blob_hash);
+    assert!(blob_file.is_file(), "blob file should exist before removal");
+    fs::remove_file(&blob_file).unwrap();
+
+    // Remove the materialised shared copy too, then re-apply the tip.
+    fs::remove_file(&shared_file).unwrap();
+    node.workspace
+        .apply_file_tip_to_disk("inline-missing.txt")
+        .await
+        .unwrap();
+
+    // The authoritative inline copy in SQLite must restore the file byte-for-byte.
+    assert!(
+        shared_file.is_file(),
+        "shared file must be re-materialised from the inline blob"
+    );
+    assert_eq!(fs::read(&shared_file).unwrap(), content);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_watcher_path_canonicalize_fallback() {
+    // Regression: macOS FSEvents (and symlinked shared dirs generally) report
+    // already-resolved paths (/private/var/...) while config.shared_dir keeps the
+    // symlinked form (/var/...). Without the canonicalize fallback every event fails
+    // strip_prefix and is silently dropped, so live watching never commits anything.
+    use std::os::unix::fs::symlink;
+
+    // Build a structure where the symlinked shared_dir path and the resolved path
+    // differ in more than a prefix swap: config.shared_dir points at
+    // <link_root>/shared-link (a symlink), while the real data lives under
+    // <real_root>/deep/shared. The resolved event path shares no prefix with the
+    // configured path, so only the canonicalize fallback can match it.
+    let real_root = TempDir::new().unwrap();
+    let link_root = TempDir::new().unwrap();
+    let real_shared = real_root.path().join("deep").join("shared");
+    fs::create_dir_all(&real_shared).unwrap();
+    let link_shared = link_root.path().join("shared-link");
+    symlink(&real_shared, &link_shared).unwrap();
+
+    let mut cfg = make_test_config(
+        &real_root,
+        "node-canon",
+        "CanonNode",
+        "linux",
+        "room-canon",
+        vec![],
+    );
+    // Point shared_dir at the symlinked path, like a user who symlinked their folder.
+    // Keep it empty at startup so initialize_and_reconcile cannot pre-commit the
+    // file and mask a broken watcher path.
+    cfg.shared_dir = link_shared.clone();
+    let configured_shared = cfg.shared_dir.clone();
+    let node = start_node(cfg).await.unwrap();
+
+    let rel = "canon-fallback.txt";
+    let raw_path = real_shared.join(rel);
+
+    // Sanity: the configured path and the resolved path must not share a prefix,
+    // otherwise the fallback branch would never be exercised and this test would
+    // silently pass even if the fallback were removed.
+    assert!(
+        !raw_path.starts_with(&configured_shared),
+        "test setup broken: resolved path must not strip against the configured shared_dir"
+    );
+    assert!(
+        node.workspace.list_files().await.is_empty(),
+        "shared dir must start empty so the watcher commit is the only source"
+    );
+
+    // Write the file only now, after startup. Feed the watcher the *resolved*
+    // path form (what macOS FSEvents reports: /private/var/... rather than the
+    // /var/... form TempDir hands out), which only the canonicalize fallback can
+    // match against the symlinked shared_dir.
+    fs::write(&raw_path, b"symlink watcher regression").unwrap();
+    let resolved_path = fs::canonicalize(&raw_path).unwrap();
+    node.workspace.handle_watched_paths(vec![resolved_path.clone()]).await;
+
+    let files = node.workspace.list_files().await;
+    let committed = files.iter().any(|f| f.rel_path == rel && !f.deleted);
+    assert!(
+        committed,
+        "watcher event with canonicalized path must commit the file despite shared_dir being a symlink"
+    );
+}
+
+#[tokio::test]
+async fn test_sync_timeout_releases_lock_and_records_failure() {
+    // Regression: sync_with_addr takes a per-address lock at entry and removes it at
+    // exit. Before the session timeout existed, a peer that accepted the TCP
+    // connection but never completed the handshake would hang read_plain_json's
+    // read_exact forever: the lock entry leaked, every later sync of that address
+    // returned Ok(0) immediately, and the address was permanently excluded from
+    // auto-sync. The timeout must bound the session, release the lock, and record
+    // the failure through the same path as any other sync error.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Accept connections and hold them open without ever writing: the peer hangs
+    // on read_exact instead of getting an immediate RST (which would surface as a
+    // connection error rather than the timeout we are testing).
+    tokio::spawn(async move {
+        let mut held: Vec<tokio::net::TcpStream> = Vec::new();
+        while let Ok((stream, _peer)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    // Keep the session budget short so the test finishes fast; the production
+    // default (60s) is unchanged.
+    unsafe { std::env::set_var("MESHNOTE_SYNC_TIMEOUT_SECS", "2") };
+
+    let dir = TempDir::new().unwrap();
+    let cfg = make_test_config(&dir, "node-timeout", "TimeoutNode", "linux", "room-timeout", vec![]);
+    let node = start_node(cfg).await.unwrap();
+
+    let peer_addr = format!("127.0.0.1:{}", addr.port());
+    let started = std::time::Instant::now();
+    let res = node.p2p.sync_with_addr(&peer_addr, "manual").await;
+    let elapsed = started.elapsed();
+
+    assert!(res.is_err(), "sync against a silent peer must fail, got {:?}", res);
+    let err_msg = format!("{:#}", res.unwrap_err());
+    assert!(
+        err_msg.contains("timed out"),
+        "error must be a timeout, got: {}",
+        err_msg
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "timeout must fire within the session budget, took {:?}",
+        elapsed
+    );
+
+    // The lock must have been released: a second call must actually attempt the
+    // connection again (and fail again), not short-circuit to Ok(0).
+    let res2 = node.p2p.sync_with_addr(&peer_addr, "manual").await;
+    assert!(
+        res2.is_err(),
+        "second sync must re-attempt and fail again, not return Ok(0) from a leaked lock"
+    );
+
+    // The failure must be recorded for the UI, not only in logs. The addr-keyed
+    // outcome only surfaces in list_peers when the address is a known manual peer,
+    // so register it the same way the UI does. This also re-runs the sync (still
+    // under the short timeout) and refreshes the recorded failure.
+    node.p2p.add_manual_peer(peer_addr.clone()).await.ok();
+    unsafe { std::env::remove_var("MESHNOTE_SYNC_TIMEOUT_SECS") };
+    let peers = node.p2p.list_peers().await;
+    let row = peers.iter().find(|p| p.addr == peer_addr);
+    assert!(row.is_some(), "failed manual addr must appear in the peer list");
+    let row = row.unwrap();
+    assert_eq!(row.status, "sync-error");
+    assert!(
+        row.last_error.as_deref().unwrap_or("").contains("超时"),
+        "peer row must show the timeout reason, got: {:?}",
+        row.last_error
+    );
+}
