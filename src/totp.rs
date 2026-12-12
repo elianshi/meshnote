@@ -344,14 +344,72 @@ pub fn is_totp_item_key(item_key: &str) -> bool {
     item_key.starts_with("memo:__totp__:")
 }
 
-pub fn encrypt_sync_payload(key: &[u8; 32], payload: &TotpSyncPayload) -> Result<String> {
+/// Encrypt a sync payload, embedding the salt used to derive the key.
+/// Format: "salt_b64:encrypted_b64" — the salt is not secret (it only
+/// becomes secret when combined with the passphrase).
+pub fn encrypt_sync_payload_with_salt(
+    key: &[u8; 32],
+    salt_b64: &str,
+    payload: &TotpSyncPayload,
+) -> Result<String> {
     let json = serde_json::to_string(payload)?;
-    encrypt_string(key, &json)
+    let encrypted = encrypt_string(key, &json)?;
+    Ok(format!("{}:{}", salt_b64, encrypted))
 }
 
-pub fn decrypt_sync_payload(key: &[u8; 32], encrypted_b64: &str) -> Result<TotpSyncPayload> {
+/// Result of decrypting a sync payload: the payload and the salt it was
+/// encrypted with (so the caller can re-derive a matching key if needed).
+pub struct DecryptSyncResult {
+    pub payload: TotpSyncPayload,
+    pub salt_b64: String,
+}
+
+/// Decrypt a sync payload. Returns the payload and the salt from the header.
+/// If the key doesn't match the salt that was used at encryption time, the
+/// AEAD tag check fails and an error is returned.
+pub fn decrypt_sync_payload(key: &[u8; 32], data: &str) -> Result<DecryptSyncResult> {
+    let (salt_b64, encrypted_b64) = data.split_once(':')
+        .ok_or_else(|| anyhow!("sync payload missing salt header"))?;
     let json = decrypt_string(key, encrypted_b64)?;
-    serde_json::from_str(&json).map_err(|e| anyhow!("invalid sync payload: {}", e))
+    let payload: TotpSyncPayload = serde_json::from_str(&json)
+        .map_err(|_| anyhow!("invalid sync payload JSON"))?;
+    Ok(DecryptSyncResult { payload, salt_b64: salt_b64.to_string() })
+}
+
+/// Convenience: decrypt a sync payload trying multiple candidate keys
+/// (derived from the same passphrase with different salts). Returns the
+/// first successful decryption along with the salt that worked.
+pub fn decrypt_sync_payload_multi(
+    passphrase: &str,
+    candidate_salts_b64: &[String],
+    data: &str,
+) -> Result<DecryptSyncResult> {
+    let (salt_b64, encrypted_b64) = data.split_once(':')
+        .ok_or_else(|| anyhow!("sync payload missing salt header"))?;
+
+    let mut tried = std::collections::HashSet::new();
+    for salt_b64_candidate in std::iter::once(salt_b64).chain(candidate_salts_b64.iter().map(|s| s.as_str())) {
+        if !tried.insert(salt_b64_candidate) { continue; }
+        let salt_bytes = match b64_decode(salt_b64_candidate) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let key = match derive_vault_key(passphrase, &salt_bytes) {
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        let json = match decrypt_string(&key, encrypted_b64) {
+            Ok(j) => j,
+            Err(_) => continue,
+        };
+        let payload: TotpSyncPayload = match serde_json::from_str(&json) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        return Ok(DecryptSyncResult { payload, salt_b64: salt_b64_candidate.to_string() });
+    }
+
+    Err(anyhow!("decryption failed with all candidate salts"))
 }
 
 #[cfg(test)]

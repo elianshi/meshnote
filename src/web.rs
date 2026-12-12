@@ -28,6 +28,7 @@ use tower_http::cors::CorsLayer;
 #[derive(Clone)]
 pub struct VaultSession {
     key: [u8; 32],
+    pub passphrase: String,
 }
 
 /// Per-IP unlock attempt tracker
@@ -1363,17 +1364,23 @@ fn require_unlocked_session(
     state: &AppState,
     peer: &SocketAddr,
     headers: &HeaderMap,
-) -> Result<[u8; 32], Response> {
+) -> Result<VaultSession, Response> {
     if !is_loopback(peer) {
         return Err(totp_error(StatusCode::FORBIDDEN, "TOTP 接口仅允许本机访问"));
     }
     let session_id = extract_session_cookie(headers)
-        .ok_or_else(|| totp_error(StatusCode::UNAUTHORIZED, "未解销"))?;
+        .ok_or_else(|| totp_error(StatusCode::UNAUTHORIZED, "未解锁"))?;
     let sessions = state.vault_sessions.lock().unwrap();
     match sessions.get(&session_id) {
-        Some(sess) => Ok(sess.key),
+        Some(sess) => Ok(sess.clone()),
         None => Err(totp_error(StatusCode::UNAUTHORIZED, "会话已过期，请重新解锁")),
     }
+}
+
+/// Read the local vault salt (base64) from vault_meta for embedding in sync memos.
+fn get_local_salt_b64(state: &AppState) -> Option<String> {
+    let db = state.workspace.db();
+    db.vault_meta_get().map(|(salt, _, _)| salt)
 }
 
 /// Commit a TOTP entry change as a memo for P2P sync.
@@ -1388,26 +1395,102 @@ async fn totp_commit_memo(
 }
 
 /// Reconcile local totp_entries with TOTP memos from P2P sync.
-async fn totp_reconcile_from_memos(state: &AppState, key: &[u8; 32]) -> anyhow::Result<()> {
+async fn totp_reconcile_from_memos(state: &AppState, session: &VaultSession) -> anyhow::Result<()> {
     let memos = state.workspace.list_memos().await;
     let db = state.workspace.db();
+
+    // Collect candidate salts: local vault salt + any salts seen in memos
+    let mut candidate_salts: Vec<String> = Vec::new();
+    if let Some((local_salt, _, _)) = db.vault_meta_get() {
+        candidate_salts.push(local_salt);
+    }
+
+    let mut decrypt_ok = 0u32;
+    let mut decrypt_fail = 0u32;
+
     for memo in &memos {
         if !crate::totp::is_totp_memo(&memo.id) || memo.deleted { continue; }
-        let payload = match crate::totp::decrypt_sync_payload(key, &memo.content) { Ok(p) => p, Err(_) => continue };
+
+        // Try decrypting with the session passphrase + candidate salts
+        let result = match crate::totp::decrypt_sync_payload_multi(
+            &session.passphrase, &candidate_salts, &memo.content,
+        ) {
+            Ok(r) => r,
+            Err(_e) => {
+                decrypt_fail += 1;
+                tracing::warn!(
+                    "TOTP reconcile: failed to decrypt memo {} (possibly wrong passphrase or corrupted data)",
+                    memo.id
+                );
+                continue;
+            }
+        };
+
+        // Add the salt from this memo to candidates if not already present
+        if !candidate_salts.contains(&result.salt_b64) {
+            candidate_salts.push(result.salt_b64.clone());
+        }
+
+        decrypt_ok += 1;
+        let payload = result.payload;
         let entry_id = payload.id.clone();
-        if payload.deleted { let _ = db.totp_delete(&entry_id); continue; }
+
+        if payload.deleted {
+            let _ = db.totp_delete(&entry_id);
+            continue;
+        }
+
         let local = db.totp_get(&entry_id)?;
-        let local_ts = local.as_ref().and_then(|row| chrono::DateTime::parse_from_rfc3339(&row.updated_at).ok().map(|dt| dt.timestamp_millis()));
-        if let Some(local_ms) = local_ts { if local_ms >= payload.updated_at_ms { continue; } }
+        let local_ts = local.as_ref().and_then(|row| {
+            chrono::DateTime::parse_from_rfc3339(&row.updated_at)
+                .ok()
+                .map(|dt| dt.timestamp_millis())
+        });
+        if let Some(local_ms) = local_ts {
+            if local_ms >= payload.updated_at_ms { continue; }
+        }
+
+        // Re-encrypt inner fields (secret_enc, password_enc) with the local key
+        // so that local code generation works with the local vault key.
+        let local_salt_bytes = db.vault_meta_get()
+            .and_then(|(s, _, _)| crate::totp::b64_decode(&s).ok())
+            .ok_or_else(|| anyhow::anyhow!("local vault salt missing"))?;
+        let local_key = crate::totp::derive_vault_key(&session.passphrase, &local_salt_bytes)?;
+
+        let remote_salt_bytes = crate::totp::b64_decode(&result.salt_b64)?;
+        let remote_key = crate::totp::derive_vault_key(&session.passphrase, &remote_salt_bytes)?;
+
+        // Decrypt inner secret_enc with remote key, re-encrypt with local key
+        let plain_secret = crate::totp::decrypt_string(&remote_key, &payload.secret_enc)?;
+        let local_secret_enc = crate::totp::encrypt_string(&local_key, &plain_secret)?;
+
+        let local_password_enc = if let Some(ref remote_pw_enc) = payload.password_enc {
+            let plain_pw = crate::totp::decrypt_string(&remote_key, remote_pw_enc)?;
+            Some(crate::totp::encrypt_string(&local_key, &plain_pw)?)
+        } else {
+            None
+        };
+
         let now = chrono::Utc::now().to_rfc3339();
         let row = TotpEntryRow {
-            id: entry_id, issuer: payload.issuer, account: payload.account,
-            password_enc: payload.password_enc, secret_enc: payload.secret_enc,
-            digits: payload.digits as i64, period: payload.period as i64, algorithm: payload.algorithm,
-            created_at: local.as_ref().map(|l| l.created_at.clone()).unwrap_or(now.clone()), updated_at: now,
+            id: entry_id,
+            issuer: payload.issuer,
+            account: payload.account,
+            password_enc: local_password_enc,
+            secret_enc: local_secret_enc,
+            digits: payload.digits as i64,
+            period: payload.period as i64,
+            algorithm: payload.algorithm,
+            created_at: local.as_ref().map(|l| l.created_at.clone()).unwrap_or(now.clone()),
+            updated_at: now,
         };
         if local.is_some() { db.totp_update(&row)?; } else { db.totp_insert(&row)?; }
     }
+
+    tracing::debug!(
+        "TOTP reconcile: {} decrypted, {} failed, {} candidate salts",
+        decrypt_ok, decrypt_fail, candidate_salts.len()
+    );
     Ok(())
 }
 
@@ -1445,7 +1528,7 @@ async fn totp_vault_setup(
     }
 
     let session_id = uuid::Uuid::new_v4().to_string();
-    state.vault_sessions.lock().unwrap().insert(session_id.clone(), VaultSession { key });
+    state.vault_sessions.lock().unwrap().insert(session_id.clone(), VaultSession { key, passphrase: req.passphrase.clone() });
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(val) = HeaderValue::from_str(&make_session_cookie(&session_id)) { resp.headers_mut().insert(SET_COOKIE, val); }
     resp
@@ -1486,7 +1569,7 @@ async fn totp_vault_unlock(
         Ok(plain) if plain == b"meshnote-vault-v1".to_vec() => {
             state.unlock_attempts.lock().unwrap().counts.remove(&client_ip);
             let session_id = uuid::Uuid::new_v4().to_string();
-            state.vault_sessions.lock().unwrap().insert(session_id.clone(), VaultSession { key });
+            state.vault_sessions.lock().unwrap().insert(session_id.clone(), VaultSession { key, passphrase: req.passphrase.clone() });
             let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
             if let Ok(val) = HeaderValue::from_str(&make_session_cookie(&session_id)) { resp.headers_mut().insert(SET_COOKIE, val); }
             resp
@@ -1541,7 +1624,8 @@ async fn totp_list_entries(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let key = match require_unlocked_session(&state, &peer, &headers) { Ok(k) => k, Err(r) => return r };
+    let session = match require_unlocked_session(&state, &peer, &headers) { Ok(s) => s, Err(r) => return r };
+    let key = session.key;
     let _ = key;
     let db = state.workspace.db();
     let entries = match db.totp_list() { Ok(e) => e, Err(e) => { tracing::warn!("totp_list: {}", e); return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "读取条目失败"); } };
@@ -1555,7 +1639,8 @@ async fn totp_create_entry(
     headers: HeaderMap,
     Json(req): Json<TotpCreateReq>,
 ) -> Response {
-    let key = match require_unlocked_session(&state, &peer, &headers) { Ok(k) => k, Err(r) => return r };
+    let session = match require_unlocked_session(&state, &peer, &headers) { Ok(s) => s, Err(r) => return r };
+    let key = session.key;
     let (issuer, account, secret_b32, digits, period, algorithm, password) = if let Some(ref uri) = req.otpauth_uri {
         match totp::parse_otpauth_uri(uri) {
             Ok(p) => (p.issuer.or(req.issuer.clone()), if p.label.is_empty() { req.account.clone() } else { Some(p.label.clone()) }, p.secret, p.digits.or(req.digits).unwrap_or(6), p.period.or(req.period).unwrap_or(30), p.algorithm.unwrap_or(totp::TotpAlgorithm::Sha1), req.password.clone()),
@@ -1577,7 +1662,11 @@ async fn totp_create_entry(
     if let Err(e) = db.totp_insert(&row) { tracing::warn!("totp_insert: {}", e); return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "保存条目失败"); }
 
     let sync = build_sync_payload(&row, false);
-    if let Ok(enc) = crate::totp::encrypt_sync_payload(&key, &sync) { let _ = totp_commit_memo(&state.workspace, &row.id, &enc).await; }
+    if let Some(salt_b64) = get_local_salt_b64(&state) {
+        if let Ok(enc) = crate::totp::encrypt_sync_payload_with_salt(&key, &salt_b64, &sync) {
+            let _ = totp_commit_memo(&state.workspace, &row.id, &enc).await;
+        }
+    }
     Json(serde_json::json!({ "ok": true, "entry": totp_entry_view(&row) })).into_response()
 }
 
@@ -1588,7 +1677,8 @@ async fn totp_update_entry(
     Path(id): Path<String>,
     Json(req): Json<TotpCreateReq>,
 ) -> Response {
-    let key = match require_unlocked_session(&state, &peer, &headers) { Ok(k) => k, Err(r) => return r };
+    let session = match require_unlocked_session(&state, &peer, &headers) { Ok(s) => s, Err(r) => return r };
+    let key = session.key;
     let db = state.workspace.db();
     let mut row = match db.totp_get(&id) { Ok(Some(r)) => r, Ok(None) => return totp_error(StatusCode::NOT_FOUND, "条目不存在"), Err(e) => { tracing::warn!("totp_get: {}", e); return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "读取条目失败"); } };
 
@@ -1621,7 +1711,11 @@ async fn totp_update_entry(
 
     if let Err(e) = db.totp_update(&row) { tracing::warn!("totp_update: {}", e); return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "更新条目失败"); }
     let sync = build_sync_payload(&row, false);
-    if let Ok(enc) = crate::totp::encrypt_sync_payload(&key, &sync) { let _ = totp_commit_memo(&state.workspace, &row.id, &enc).await; }
+    if let Some(salt_b64) = get_local_salt_b64(&state) {
+        if let Ok(enc) = crate::totp::encrypt_sync_payload_with_salt(&key, &salt_b64, &sync) {
+            let _ = totp_commit_memo(&state.workspace, &row.id, &enc).await;
+        }
+    }
     Json(serde_json::json!({ "ok": true, "entry": totp_entry_view(&row) })).into_response()
 }
 
@@ -1631,12 +1725,17 @@ async fn totp_delete_entry(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let key = match require_unlocked_session(&state, &peer, &headers) { Ok(k) => k, Err(r) => return r };
+    let session = match require_unlocked_session(&state, &peer, &headers) { Ok(s) => s, Err(r) => return r };
+    let key = session.key;
     let db = state.workspace.db();
     match db.totp_delete(&id) {
         Ok(true) => {
             let sync = crate::totp::TotpSyncPayload { id: id.clone(), issuer: None, account: None, password_enc: None, secret_enc: String::new(), digits: 6, period: 30, algorithm: "SHA1".to_string(), updated_at_ms: chrono::Utc::now().timestamp_millis(), deleted: true, tombstone_ts_ms: Some(chrono::Utc::now().timestamp_millis()) };
-            if let Ok(enc) = crate::totp::encrypt_sync_payload(&key, &sync) { let _ = totp_commit_memo(&state.workspace, &id, &enc).await; }
+            if let Some(salt_b64) = get_local_salt_b64(&state) {
+                if let Ok(enc) = crate::totp::encrypt_sync_payload_with_salt(&key, &salt_b64, &sync) {
+                    let _ = totp_commit_memo(&state.workspace, &id, &enc).await;
+                }
+            }
             Json(serde_json::json!({ "ok": true })).into_response()
         }
         Ok(false) => totp_error(StatusCode::NOT_FOUND, "条目不存在"),
@@ -1649,8 +1748,8 @@ async fn totp_reconcile_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let key = match require_unlocked_session(&state, &peer, &headers) { Ok(k) => k, Err(r) => return r };
-    match totp_reconcile_from_memos(&state, &key).await {
+    let session = match require_unlocked_session(&state, &peer, &headers) { Ok(s) => s, Err(r) => return r };
+    match totp_reconcile_from_memos(&state, &session).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => { tracing::warn!("totp_reconcile: {}", e); totp_error(StatusCode::INTERNAL_SERVER_ERROR, "同步对账失败") }
     }
@@ -1662,7 +1761,8 @@ async fn totp_get_code(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let key = match require_unlocked_session(&state, &peer, &headers) { Ok(k) => k, Err(r) => return r };
+    let session = match require_unlocked_session(&state, &peer, &headers) { Ok(s) => s, Err(r) => return r };
+    let key = session.key;
     let db = state.workspace.db();
     let row = match db.totp_get(&id) { Ok(Some(r)) => r, Ok(None) => return totp_error(StatusCode::NOT_FOUND, "条目不存在"), Err(e) => { tracing::warn!("totp_get code: {}", e); return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "读取条目失败"); } };
     let secret_b32 = match totp::decrypt_string(&key, &row.secret_enc) { Ok(s) => s, Err(_) => return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "解密失败") };

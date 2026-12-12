@@ -556,3 +556,135 @@ async fn test_totp_otpauth_uri_error_no_secret_leak() {
         body
     );
 }
+
+// ── Cross-node salt sync regression tests (P0 fix verification) ──
+
+#[test]
+fn test_cross_node_decrypt_with_embedded_salt() {
+    // Simulate Node A: setup vault with salt_A, encrypt an entry
+    let passphrase = "shared-room-passphrase";
+    let salt_a = [42u8; 32]; // Node A's random salt
+    let key_a = meshnote::totp::derive_vault_key(passphrase, &salt_a).unwrap();
+
+    let payload = meshnote::totp::TotpSyncPayload {
+        id: "entry-uuid-1".into(),
+        issuer: Some("GitHub".into()),
+        account: Some("alice@example.com".into()),
+        password_enc: Some(meshnote::totp::encrypt_string(&key_a, "hunter2").unwrap()),
+        secret_enc: meshnote::totp::encrypt_string(&key_a, "JBSWY3DPEHPK3PXP").unwrap(),
+        digits: 6,
+        period: 30,
+        algorithm: "SHA1".into(),
+        updated_at_ms: 1700000000000,
+        deleted: false,
+        tombstone_ts_ms: None,
+    };
+
+    // Encrypt the sync payload embedding Node A's salt
+    let salt_a_b64 = meshnote::totp::b64_encode(&salt_a);
+    let sync_data = meshnote::totp::encrypt_sync_payload_with_salt(&key_a, &salt_a_b64, &payload).unwrap();
+
+    // Simulate Node B: has the synced memo content, knows the passphrase,
+    // but has its OWN salt_b (different from A)
+    let salt_b = [99u8; 32];
+    let _key_b = meshnote::totp::derive_vault_key(passphrase, &salt_b).unwrap();
+
+    // Node B uses decrypt_sync_payload_multi — it should find the salt
+    // embedded in the data and derive the correct key from it
+    let result = meshnote::totp::decrypt_sync_payload_multi(
+        passphrase,
+        &[meshnote::totp::b64_encode(&salt_b)], // B's local salt as candidate
+        &sync_data,
+    ).expect("Node B should successfully decrypt with passphrase + embedded salt");
+
+    // Verify the payload is correct
+    assert_eq!(result.payload.id, "entry-uuid-1");
+    assert_eq!(result.payload.issuer.as_deref(), Some("GitHub"));
+    assert_eq!(result.payload.account.as_deref(), Some("alice@example.com"));
+    assert_eq!(result.salt_b64, salt_a_b64);
+
+    // Verify inner fields can be decrypted with Node A's key
+    let plain_secret = meshnote::totp::decrypt_string(&key_a, &result.payload.secret_enc).unwrap();
+    assert_eq!(plain_secret, "JBSWY3DPEHPK3PXP");
+    let plain_pw = meshnote::totp::decrypt_string(&key_a, result.payload.password_enc.as_ref().unwrap()).unwrap();
+    assert_eq!(plain_pw, "hunter2");
+}
+
+#[test]
+fn test_cross_node_wrong_passphrase_fails() {
+    let passphrase_a = "correct-passphrase";
+    let passphrase_b = "wrong-passphrase";
+    let salt_a = [7u8; 32];
+    let key_a = meshnote::totp::derive_vault_key(passphrase_a, &salt_a).unwrap();
+
+    let payload = meshnote::totp::TotpSyncPayload {
+        id: "entry-2".into(),
+        issuer: None,
+        account: None,
+        password_enc: None,
+        secret_enc: meshnote::totp::encrypt_string(&key_a, "DEADBEEF").unwrap(),
+        digits: 6,
+        period: 30,
+        algorithm: "SHA1".into(),
+        updated_at_ms: 1700000000000,
+        deleted: false,
+        tombstone_ts_ms: None,
+    };
+
+    let salt_a_b64 = meshnote::totp::b64_encode(&salt_a);
+    let sync_data = meshnote::totp::encrypt_sync_payload_with_salt(&key_a, &salt_a_b64, &payload).unwrap();
+
+    // Node B tries with wrong passphrase — should fail
+    let salt_b = [11u8; 32];
+    let result = meshnote::totp::decrypt_sync_payload_multi(
+        passphrase_b,
+        &[meshnote::totp::b64_encode(&salt_b)],
+        &sync_data,
+    );
+    assert!(result.is_err(), "Wrong passphrase must fail decryption");
+}
+
+#[test]
+fn test_cross_node_reencrypt_inner_fields() {
+    // Verify that after cross-node decrypt, inner fields encrypted with
+    // Node A's key can be decrypted, then re-encrypted with Node B's key
+    // and the re-encrypted versions are decryptable with Node B's key.
+    let passphrase = "room-key-2024";
+    let salt_a = [1u8; 32];
+    let salt_b = [2u8; 32];
+    let key_a = meshnote::totp::derive_vault_key(passphrase, &salt_a).unwrap();
+    let key_b = meshnote::totp::derive_vault_key(passphrase, &salt_b).unwrap();
+
+    let original_secret = "ZGYGV3TOBNAXC6ZY";
+    let enc_a = meshnote::totp::encrypt_string(&key_a, original_secret).unwrap();
+
+    // Simulate what reconcile does: decrypt with key_a (via salt_a from memo),
+    // re-encrypt with key_b
+    let plain = meshnote::totp::decrypt_string(&key_a, &enc_a).unwrap();
+    assert_eq!(plain, original_secret);
+    let enc_b = meshnote::totp::encrypt_string(&key_b, &plain).unwrap();
+
+    // Node B can decrypt its own re-encrypted data
+    let recovered = meshnote::totp::decrypt_string(&key_b, &enc_b).unwrap();
+    assert_eq!(recovered, original_secret);
+
+    // Node A cannot decrypt Node B's re-encrypted data (different key)
+    assert!(meshnote::totp::decrypt_string(&key_a, &enc_b).is_err());
+}
+
+#[test]
+fn test_different_salts_produce_different_keys() {
+    // Confirms that same passphrase + different salt = different key,
+    // which is exactly why salt must be synced for cross-node decryption
+    let passphrase = "same-pass";
+    let salt_a = [1u8; 32];
+    let salt_b = [2u8; 32];
+    let key_a = meshnote::totp::derive_vault_key(passphrase, &salt_a).unwrap();
+    let key_b = meshnote::totp::derive_vault_key(passphrase, &salt_b).unwrap();
+    assert_ne!(key_a, key_b, "Different salts must produce different keys");
+
+    let plaintext = "test-secret";
+    let enc_a = meshnote::totp::encrypt_string(&key_a, plaintext).unwrap();
+    // key_b cannot decrypt key_a's ciphertext
+    assert!(meshnote::totp::decrypt_string(&key_b, &enc_a).is_err());
+}
