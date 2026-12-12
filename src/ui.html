@@ -4597,7 +4597,10 @@ function totpRenderEntries() {
 }
 
 async function totpRefreshCodes() {
-  if (!totpState.unlocked || totpState.entries.length === 0) return;
+  if (!totpState.unlocked) return;
+  // Trigger sync reconciliation (fire-and-forget)
+  try { api('/api/totp/reconcile', {method:'POST'}); } catch(e) {}
+  if (totpState.entries.length === 0) { await totpLoadEntries(); return; }
   for (const e of totpState.entries) {
     try {
       const data = await api('/api/totp/entries/' + encodeURIComponent(e.id) + '/code');

@@ -55,13 +55,18 @@ pub async fn start_node(config: RuntimeConfig) -> Result<RunningNode> {
         updater: Arc::clone(&updater),
         github: Arc::clone(&github),
         http_port,
-        vault_key: Arc::new(std::sync::Mutex::new(None)),
-        vault_fail_count: Arc::new(std::sync::Mutex::new(0)),
+        vault_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        unlock_attempts: Arc::new(std::sync::Mutex::new(web::IpAttemptTracker {
+            counts: std::collections::HashMap::new(),
+        })),
     };
     let app = build_router(state);
 
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(http_listener, app).await {
+        if let Err(e) = axum::serve(
+            http_listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        ).await {
             tracing::error!("HTTP server exited: {}", e);
         }
     });

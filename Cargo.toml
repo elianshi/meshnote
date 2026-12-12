@@ -1,6 +1,6 @@
 [package]
 name = "meshnote"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 description = "Cross-platform LAN P2P shared files & memos system with immutable DAG change nodes"
 
@@ -40,4 +40,4 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 [dev-dependencies]
 tempfile = "3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "cookies"] }

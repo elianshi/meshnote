@@ -308,6 +308,52 @@ pub fn decrypt_string(key: &[u8; 32], encoded: &str) -> Result<String> {
     String::from_utf8(pt).map_err(|_| anyhow!("plaintext is not valid UTF-8"))
 }
 
+
+// ---------------------------------------------------------------------------
+// TOTP sync payload (carried inside memo channel)
+// ---------------------------------------------------------------------------
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpSyncPayload {
+    pub id: String,
+    pub issuer: Option<String>,
+    pub account: Option<String>,
+    pub password_enc: Option<String>,
+    pub secret_enc: String,
+    pub digits: u32,
+    pub period: u32,
+    pub algorithm: String,
+    pub updated_at_ms: i64,
+    pub deleted: bool,
+    pub tombstone_ts_ms: Option<i64>,
+}
+
+pub const TOTP_MEMO_PREFIX: &str = "__totp__:";
+
+pub fn totp_memo_id(entry_id: &str) -> String {
+    format!("{}{}", TOTP_MEMO_PREFIX, entry_id)
+}
+
+pub fn is_totp_memo(id: &str) -> bool {
+    id.starts_with(TOTP_MEMO_PREFIX)
+}
+
+pub fn is_totp_item_key(item_key: &str) -> bool {
+    item_key.starts_with("memo:__totp__:")
+}
+
+pub fn encrypt_sync_payload(key: &[u8; 32], payload: &TotpSyncPayload) -> Result<String> {
+    let json = serde_json::to_string(payload)?;
+    encrypt_string(key, &json)
+}
+
+pub fn decrypt_sync_payload(key: &[u8; 32], encrypted_b64: &str) -> Result<TotpSyncPayload> {
+    let json = decrypt_string(key, encrypted_b64)?;
+    serde_json::from_str(&json).map_err(|e| anyhow!("invalid sync payload: {}", e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
