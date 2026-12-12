@@ -775,6 +775,9 @@ async fn update_memo(
     Path(id): Path<String>,
     Json(req): Json<SaveMemoReq>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    if crate::totp::is_totp_memo(&id) {
+        return Err((StatusCode::FORBIDDEN, "Reserved memo id prefix".into()));
+    }
     let (memo, node) = state
         .workspace
         .save_memo(Some(id), req.title, req.content, req.tags, req.pinned)
@@ -787,6 +790,9 @@ async fn delete_memo(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    if crate::totp::is_totp_memo(&id) {
+        return Err((StatusCode::FORBIDDEN, "Reserved memo id prefix".into()));
+    }
     let node = state
         .workspace
         .delete_memo(&id)
@@ -799,6 +805,9 @@ async fn export_memo_md(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Response, (StatusCode, String)> {
+    if crate::totp::is_totp_memo(&id) {
+        return Err((StatusCode::FORBIDDEN, "Reserved memo id prefix".into()));
+    }
     let (filename, bytes) = state
         .workspace
         .export_memo_markdown(&id)
@@ -1662,12 +1671,22 @@ async fn totp_create_entry(
     if let Err(e) = db.totp_insert(&row) { tracing::warn!("totp_insert: {}", e); return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "保存条目失败"); }
 
     let sync = build_sync_payload(&row, false);
+    let mut sync_warning: Option<&str> = None;
     if let Some(salt_b64) = get_local_salt_b64(&state) {
         if let Ok(enc) = crate::totp::encrypt_sync_payload_with_salt(&key, &salt_b64, &sync) {
-            let _ = totp_commit_memo(&state.workspace, &row.id, &enc).await;
+            if let Err(e) = totp_commit_memo(&state.workspace, &row.id, &enc).await {
+                tracing::error!("TOTP sync commit failed for create {}: {}", row.id, e);
+                sync_warning = Some("本地已保存但同步写入失败");
+            }
+        } else {
+            sync_warning = Some("本地已保存但同步加密失败");
         }
+    } else {
+        sync_warning = Some("本地已保存但同步 salt 缺失");
     }
-    Json(serde_json::json!({ "ok": true, "entry": totp_entry_view(&row) })).into_response()
+    let mut resp = serde_json::json!({ "ok": true, "entry": totp_entry_view(&row) });
+    if let Some(w) = sync_warning { resp["sync_warning"] = serde_json::Value::String(w.to_string()); }
+    Json(resp).into_response()
 }
 
 async fn totp_update_entry(
@@ -1711,12 +1730,22 @@ async fn totp_update_entry(
 
     if let Err(e) = db.totp_update(&row) { tracing::warn!("totp_update: {}", e); return totp_error(StatusCode::INTERNAL_SERVER_ERROR, "更新条目失败"); }
     let sync = build_sync_payload(&row, false);
+    let mut sync_warning: Option<&str> = None;
     if let Some(salt_b64) = get_local_salt_b64(&state) {
         if let Ok(enc) = crate::totp::encrypt_sync_payload_with_salt(&key, &salt_b64, &sync) {
-            let _ = totp_commit_memo(&state.workspace, &row.id, &enc).await;
+            if let Err(e) = totp_commit_memo(&state.workspace, &row.id, &enc).await {
+                tracing::error!("TOTP sync commit failed for update {}: {}", row.id, e);
+                sync_warning = Some("本地已更新但同步写入失败");
+            }
+        } else {
+            sync_warning = Some("本地已更新但同步加密失败");
         }
+    } else {
+        sync_warning = Some("本地已更新但同步 salt 缺失");
     }
-    Json(serde_json::json!({ "ok": true, "entry": totp_entry_view(&row) })).into_response()
+    let mut resp = serde_json::json!({ "ok": true, "entry": totp_entry_view(&row) });
+    if let Some(w) = sync_warning { resp["sync_warning"] = serde_json::Value::String(w.to_string()); }
+    Json(resp).into_response()
 }
 
 async fn totp_delete_entry(
@@ -1731,12 +1760,22 @@ async fn totp_delete_entry(
     match db.totp_delete(&id) {
         Ok(true) => {
             let sync = crate::totp::TotpSyncPayload { id: id.clone(), issuer: None, account: None, password_enc: None, secret_enc: String::new(), digits: 6, period: 30, algorithm: "SHA1".to_string(), updated_at_ms: chrono::Utc::now().timestamp_millis(), deleted: true, tombstone_ts_ms: Some(chrono::Utc::now().timestamp_millis()) };
+            let mut sync_warning: Option<&str> = None;
             if let Some(salt_b64) = get_local_salt_b64(&state) {
                 if let Ok(enc) = crate::totp::encrypt_sync_payload_with_salt(&key, &salt_b64, &sync) {
-                    let _ = totp_commit_memo(&state.workspace, &id, &enc).await;
+                    if let Err(e) = totp_commit_memo(&state.workspace, &id, &enc).await {
+                        tracing::error!("TOTP sync commit failed for delete {}: {}", id, e);
+                        sync_warning = Some("本地已删除但同步写入失败");
+                    }
+                } else {
+                    sync_warning = Some("本地已删除但同步加密失败");
                 }
+            } else {
+                sync_warning = Some("本地已删除但同步 salt 缺失");
             }
-            Json(serde_json::json!({ "ok": true })).into_response()
+            let mut resp = serde_json::json!({ "ok": true });
+            if let Some(w) = sync_warning { resp["sync_warning"] = serde_json::Value::String(w.to_string()); }
+            Json(resp).into_response()
         }
         Ok(false) => totp_error(StatusCode::NOT_FOUND, "条目不存在"),
         Err(e) => { tracing::warn!("totp_delete: {}", e); totp_error(StatusCode::INTERNAL_SERVER_ERROR, "删除条目失败") }

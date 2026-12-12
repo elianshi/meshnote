@@ -4668,9 +4668,9 @@ async function totpSubmitEntry() {
     secret = document.getElementById('totp-add-secret').value.trim();
   }
 
-  if (!secret) { errEl.textContent = '请输入密钥或 otpauth 链接'; errEl.style.display = ''; return; }
+  if (!secret && !totpState.editingId) { errEl.textContent = '请输入密钥或 otpauth 链接'; errEl.style.display = ''; return; }
 
-  const body = { issuer: issuer || undefined, account: account || undefined, secret, password: password || undefined };
+  const body = { issuer: issuer || undefined, account: account || undefined, secret: secret || undefined, password: password || undefined };
 
   try {
     if (totpState.editingId) {
