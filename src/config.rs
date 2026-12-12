@@ -99,10 +99,94 @@ pub struct RuntimeConfig {
     pub no_discovery: bool,
     pub initial_peers: Vec<String>,
     pub wait_bind: bool,
+    pub settings_file: PathBuf,
+    /// Field names that came from an explicit CLI flag; settings.json cannot
+    /// override them (an explicit flag always wins over a saved value).
+    pub cli_locked: Vec<String>,
     #[serde(skip)]
     pub self_binary_override: Option<PathBuf>,
     #[serde(skip)]
     pub skip_process_exit_on_update: bool,
+}
+
+/// Values persisted through the Web UI settings page.
+///
+/// Every field is optional: `None` means "not overridden", so the CLI value or
+/// the compiled-in default stays in force. Nothing here changes a running node —
+/// the file is applied on the next start, which is why the page reports which
+/// fields still need a restart.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsOverrides {
+    pub node_name: Option<String>,
+    pub secret: Option<String>,
+    pub http_bind: Option<String>,
+    pub http_port: Option<u16>,
+    pub p2p_port: Option<u16>,
+    pub discovery_port: Option<u16>,
+    pub auto_update: Option<bool>,
+    pub github_repo: Option<String>,
+}
+
+impl SettingsOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.node_name.is_none()
+            && self.secret.is_none()
+            && self.http_bind.is_none()
+            && self.http_port.is_none()
+            && self.p2p_port.is_none()
+            && self.discovery_port.is_none()
+            && self.auto_update.is_none()
+            && self.github_repo.is_none()
+    }
+}
+
+pub fn settings_file_path(meta_dir: &Path) -> PathBuf {
+    meta_dir.join("settings.json")
+}
+
+/// Read the persisted overrides. A missing or corrupt file is not an error: it
+/// just means "nothing overridden", so a bad edit cannot lock the node out of
+/// starting (the file is re-written on the next save).
+pub fn load_settings(meta_dir: &Path) -> SettingsOverrides {
+    let path = settings_file_path(meta_dir);
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|err| {
+            tracing::warn!(
+                "ignoring unparsable settings file {}: {}",
+                path.display(),
+                err
+            );
+            SettingsOverrides::default()
+        }),
+        Err(_) => SettingsOverrides::default(),
+    }
+}
+
+pub fn save_settings(meta_dir: &Path, settings: &SettingsOverrides) -> anyhow::Result<PathBuf> {
+    fs::create_dir_all(meta_dir)?;
+    let path = settings_file_path(meta_dir);
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(settings)?;
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// The values the binary ships with, read straight off clap so the Web UI hint
+/// cannot drift from the real defaults.
+pub fn compiled_defaults() -> SettingsOverrides {
+    let args = CliArgs::parse_from(["meshnote"]);
+    SettingsOverrides {
+        node_name: None,
+        secret: Some(args.secret),
+        http_bind: Some(args.http_bind),
+        http_port: Some(args.http_port),
+        p2p_port: Some(args.p2p_port),
+        discovery_port: Some(args.discovery_port),
+        auto_update: Some(!args.no_auto_update),
+        github_repo: Some(args.github_repo),
+    }
 }
 
 pub fn current_os_tag() -> String {
@@ -214,12 +298,33 @@ pub fn load_or_create_node_identity(meta_dir: &Path) -> anyhow::Result<(String, 
 }
 
 impl RuntimeConfig {
-    pub fn from_cli(args: CliArgs) -> anyhow::Result<Self> {
+    pub fn from_cli(args: CliArgs, cli_locked: Vec<String>) -> anyhow::Result<Self> {
         let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
         let meta_dir = data_dir.join(".meshnote");
         let shared_dir = args.shared_dir.unwrap_or_else(|| data_dir.join("shared"));
         fs::create_dir_all(&meta_dir)?;
         fs::create_dir_all(&shared_dir)?;
+
+        let settings = load_settings(&meta_dir);
+        let settings_file = settings_file_path(&meta_dir);
+        let free = |field: &str| !cli_locked.iter().any(|f| f == field);
+
+        let pick_str = |field: &str, cli: String, saved: Option<String>| -> String {
+            if let Some(v) = saved.filter(|_| free(field)) {
+                let trimmed = v.trim().to_string();
+                if !trimmed.is_empty() {
+                    return trimmed;
+                }
+            }
+            cli
+        };
+        let pick_u16 = |field: &str, cli: u16, saved: Option<u16>| -> u16 {
+            if free(field) {
+                saved.unwrap_or(cli)
+            } else {
+                cli
+            }
+        };
 
         let (node_id, keypair) = load_or_create_node_identity(&meta_dir)?;
         let chain_id = args.chain.trim().to_string();
@@ -228,9 +333,11 @@ impl RuntimeConfig {
         } else {
             chain_id
         };
+        // `--name` has no clap default, so a provided flag already wins here.
         let node_name = args
             .name
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| settings.node_name.clone().filter(|_| free("node_name")))
             .unwrap_or_else(default_hostname);
         let os_name = current_os_tag();
         let platform = current_platform_tag();
@@ -238,7 +345,13 @@ impl RuntimeConfig {
             .app_version
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| APP_VERSION.to_string());
-        let cluster_id = crate::crypto::cluster_id(&args.secret);
+        let secret = pick_str("secret", args.secret, settings.secret.clone());
+        let cluster_id = crate::crypto::cluster_id(&secret);
+        let auto_update = if free("auto_update") {
+            settings.auto_update.unwrap_or(!args.no_auto_update)
+        } else {
+            !args.no_auto_update
+        };
 
         Ok(Self {
             node_id,
@@ -246,25 +359,42 @@ impl RuntimeConfig {
             os_name,
             platform,
             app_version,
-            auto_update: !args.no_auto_update,
-            github_repo: args.github_repo,
+            auto_update,
+            github_repo: pick_str("github_repo", args.github_repo, settings.github_repo.clone()),
             chain_id,
             node_pubkey: keypair.pubkey_hex,
             node_secret_hex: keypair.secret_hex,
-            secret: args.secret,
+            secret,
             cluster_id,
             data_dir,
             meta_dir,
             shared_dir,
-            http_bind: args.http_bind,
-            http_port: args.http_port,
-            p2p_port: args.p2p_port,
-            discovery_port: args.discovery_port,
+            http_bind: pick_str("http_bind", args.http_bind, settings.http_bind.clone()),
+            http_port: pick_u16("http_port", args.http_port, settings.http_port),
+            p2p_port: pick_u16("p2p_port", args.p2p_port, settings.p2p_port),
+            discovery_port: pick_u16("discovery_port", args.discovery_port, settings.discovery_port),
             no_discovery: args.no_discovery,
             initial_peers: args.peers,
             wait_bind: args.wait_bind,
+            settings_file,
+            cli_locked,
             self_binary_override: None,
             skip_process_exit_on_update: false,
         })
+    }
+
+    /// Currently effective values, shaped like the settings file so the Web UI
+    /// can diff them against what is saved on disk.
+    pub fn effective_settings(&self) -> SettingsOverrides {
+        SettingsOverrides {
+            node_name: Some(self.node_name.clone()),
+            secret: Some(self.secret.clone()),
+            http_bind: Some(self.http_bind.clone()),
+            http_port: Some(self.http_port),
+            p2p_port: Some(self.p2p_port),
+            discovery_port: Some(self.discovery_port),
+            auto_update: Some(self.auto_update),
+            github_repo: Some(self.github_repo.clone()),
+        }
     }
 }

@@ -1,7 +1,22 @@
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches};
 use meshnote::config::{CliArgs, RuntimeConfig};
 use meshnote::start_node;
 use tracing_subscriber::EnvFilter;
+
+/// Maps a clap argument id to the `settings.json` field it pins. When one of
+/// these comes from the command line (or its MESHNOTE_* env var), the saved Web
+/// UI value must not win — an explicit flag beats a click in the browser.
+const CLI_LOCKABLE: &[(&str, &str)] = &[
+    ("name", "node_name"),
+    ("secret", "secret"),
+    ("http_bind", "http_bind"),
+    ("http_port", "http_port"),
+    ("p2p_port", "p2p_port"),
+    ("discovery_port", "discovery_port"),
+    ("no_auto_update", "auto_update"),
+    ("github_repo", "github_repo"),
+];
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -11,8 +26,15 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let args = CliArgs::parse();
-    let config = RuntimeConfig::from_cli(args)?;
+    let matches = CliArgs::command().get_matches();
+    let mut cli_locked = Vec::new();
+    for (arg_id, field) in CLI_LOCKABLE {
+        if matches!(matches.value_source(arg_id), Some(ValueSource::CommandLine) | Some(ValueSource::EnvVariable)) {
+            cli_locked.push((*field).to_string());
+        }
+    }
+    let args = <CliArgs as FromArgMatches>::from_arg_matches(&matches)?;
+    let config = RuntimeConfig::from_cli(args, cli_locked)?;
 
     tracing::info!(
         "Starting MeshNote v{} [{}] ({}) cluster={}",
@@ -23,6 +45,15 @@ async fn main() -> anyhow::Result<()> {
     );
     tracing::info!("Shared folder: {}", config.shared_dir.display());
     tracing::info!("DAG & blobs store: {}", config.meta_dir.display());
+    if config.settings_file.is_file() {
+        tracing::info!("Web settings applied from {}", config.settings_file.display());
+    }
+    if !config.cli_locked.is_empty() {
+        tracing::info!(
+            "Pinned by command line, Web UI cannot override: {}",
+            config.cli_locked.join(", ")
+        );
+    }
 
     let node = start_node(config.clone()).await?;
     tracing::info!(

@@ -40,6 +40,7 @@ fn make_test_config(
         node_secret_hex: kp.secret_hex,
         secret: secret.to_string(),
         cluster_id: cluster_id(secret),
+        settings_file: meta_dir.join("settings.json"),
         data_dir,
         meta_dir,
         shared_dir,
@@ -50,6 +51,7 @@ fn make_test_config(
         no_discovery: true,
         initial_peers,
         wait_bind: false,
+        cli_locked: Vec::new(),
         self_binary_override: None,
         skip_process_exit_on_update: true,
     }

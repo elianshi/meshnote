@@ -1593,6 +1593,14 @@ dialog.modal::backdrop {
           <span>设备接入</span>
         </span>
       </button>
+
+      <div class="rail-section-label">本机配置</div>
+      <button type="button" class="nav-item" data-tab="settings" onclick="switchTab('settings')">
+        <span class="nav-item-left">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9v0c.14.36.42.66.77.82H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>设置</span>
+        </span>
+      </button>
     </nav>
 
     <div class="rail-alerts">
@@ -2042,6 +2050,103 @@ dialog.modal::backdrop {
         </div>
       </div>
     </section>
+
+    <section id="tab-settings" class="view" aria-label="设置">
+      <div class="scroll-view">
+        <div class="page-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">设置</h1>
+              <p class="page-desc">这里的值会写入本机设置文件并覆盖程序默认值；启动时显式给出的命令行参数仍然优先。监听地址、端口与房间口令需要重启节点后生效。</p>
+            </div>
+            <button type="button" class="sm" onclick="loadSettings()">重新读取</button>
+          </div>
+
+          <div id="settings-status" class="notice-banner" style="display:none"></div>
+
+          <div class="card">
+            <div class="card-header">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="card-title">节点身份</span>
+                <span id="settings-node-badge" class="badge">-</span>
+              </div>
+            </div>
+            <div class="card-body" style="display:flex;flex-direction:column;gap:14px">
+              <div style="display:flex;flex-direction:column;gap:5px">
+                <div class="muted" style="font-size:12px">节点名称（显示在其他设备的节点列表里）</div>
+                <input id="set-node-name" type="text" maxlength="64" placeholder="留空使用主机名" style="width:320px;max-width:100%" />
+              </div>
+              <div style="display:flex;flex-direction:column;gap:5px">
+                <div class="muted" style="font-size:12px">房间口令（同一口令的设备自动归为同一同步群组；至少 8 个字符）</div>
+                <input id="set-secret" type="password" maxlength="128" autocomplete="new-password" placeholder="留空表示不修改当前口令" style="width:320px;max-width:100%" />
+                <div id="set-secret-hint" class="muted" style="font-size:12px"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">网络监听</span>
+            </div>
+            <div class="card-body" style="display:flex;flex-direction:column;gap:14px">
+              <div style="display:flex;flex-direction:column;gap:5px">
+                <div class="muted" style="font-size:12px">HTTP / Web UI 监听地址</div>
+                <input id="set-http-bind" type="text" placeholder="0.0.0.0" style="width:220px" />
+                <div class="muted" style="font-size:12px">0.0.0.0 = 局域网内其他设备可直接访问本机面板；127.0.0.1 = 仅本机可访问（更安全）。</div>
+              </div>
+              <div style="display:flex;gap:14px;flex-wrap:wrap">
+                <div style="display:flex;flex-direction:column;gap:5px">
+                  <div class="muted" style="font-size:12px">HTTP 端口</div>
+                  <input id="set-http-port" type="text" inputmode="numeric" placeholder="8765" style="width:120px" />
+                </div>
+                <div style="display:flex;flex-direction:column;gap:5px">
+                  <div class="muted" style="font-size:12px">P2P 端口（0 = 系统分配）</div>
+                  <input id="set-p2p-port" type="text" inputmode="numeric" placeholder="47778" style="width:140px" />
+                </div>
+                <div style="display:flex;flex-direction:column;gap:5px">
+                  <div class="muted" style="font-size:12px">局域网发现端口</div>
+                  <input id="set-discovery-port" type="text" inputmode="numeric" placeholder="47777" style="width:140px" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">更新与来源</span>
+            </div>
+            <div class="card-body" style="display:flex;flex-direction:column;gap:14px">
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+                <input id="set-auto-update" type="checkbox" />
+                <span>允许局域网自动更新（检测到更高版本的节点时自动拉取）</span>
+              </label>
+              <div style="display:flex;flex-direction:column;gap:5px">
+                <div class="muted" style="font-size:12px">GitHub 仓库（owner/repo，用于版本历史与跨平台下载）</div>
+                <input id="set-github-repo" type="text" placeholder="elianshi/meshnote" style="width:260px" />
+              </div>
+            </div>
+          </div>
+
+          <div class="card highlighted">
+            <div class="card-header">
+              <span class="card-title">保存修改</span>
+            </div>
+            <div class="card-body" style="display:flex;flex-direction:column;gap:12px">
+              <div class="muted" style="font-size:12.5px">
+                本机面板没有登录态，因此修改配置需要用<strong>当前房间口令</strong>确认一次身份。
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <input id="set-confirm-secret" type="password" autocomplete="current-password" placeholder="当前房间口令" style="width:240px" onkeydown="if(event.key==='Enter') saveSettings()" />
+                <button type="button" id="btn-save-settings" class="primary sm" onclick="saveSettings()">保存并写入设置文件</button>
+                <button type="button" class="sm" onclick="resetSettingsForm()">恢复为当前生效值</button>
+              </div>
+              <div id="settings-result" style="font-size:12.5px"></div>
+              <div id="settings-file-hint" class="muted mono" style="font-size:11.5px"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 </div>
 
@@ -2186,6 +2291,7 @@ const TAB_TITLES = {
   nodes: '同步链',
   peers: '局域网节点',
   install: '设备接入',
+  settings: '设置',
 };
 
 function esc(s) {
@@ -2345,6 +2451,7 @@ function switchTab(name) {
   const titleEl = document.getElementById('mobile-title');
   if (titleEl) titleEl.textContent = TAB_TITLES[name] || 'MeshNote';
   closeMobileRail();
+  if (name === 'settings' && !settingsState.loaded) loadSettings();
 }
 
 function openMobileRail() {
@@ -4060,6 +4167,171 @@ function oneClickDeployForVisitor() {
       guide.innerHTML = `已开始下载 <strong>meshnote-join.sh</strong> 并复制命令，在终端执行 <span class="mono">bash ~/Downloads/meshnote-join.sh</span> 或直接粘贴已复制命令即可完成部署。`;
     }
     showToast('已开始下载部署脚本并复制终端命令');
+  }
+}
+
+// ---- SETTINGS ----
+const settingsState = {
+  loaded: false,
+  effective: null,
+  defaults: null,
+  cliLocked: [],
+  secretSet: false,
+  settingsFile: '',
+};
+
+const SETTING_FIELD_LABELS = {
+  node_name: '节点名称',
+  secret: '房间口令',
+  http_bind: '监听地址',
+  http_port: 'HTTP 端口',
+  p2p_port: 'P2P 端口',
+  discovery_port: '发现端口',
+  auto_update: '自动更新',
+  github_repo: 'GitHub 仓库',
+};
+
+function sval(id) {
+  const el = document.getElementById(id);
+  return el ? el.value.trim() : '';
+}
+
+function sportOrNull(id) {
+  const raw = sval(id);
+  if (!raw) return { value: null };
+  if (!/^\d{1,5}$/.test(raw)) return { error: `端口必须是数字：${raw}` };
+  const n = Number(raw);
+  if (n > 65535) return { error: `端口超出范围：${raw}` };
+  return { value: n };
+}
+
+function fillSettingsForm() {
+  const eff = settingsState.effective || {};
+  const def = settingsState.defaults || {};
+  document.getElementById('set-node-name').value = eff.node_name || '';
+  document.getElementById('set-secret').value = '';
+  document.getElementById('set-http-bind').value = eff.http_bind || def.http_bind || '';
+  document.getElementById('set-http-port').value = eff.http_port ?? def.http_port ?? '';
+  document.getElementById('set-p2p-port').value = eff.p2p_port ?? def.p2p_port ?? '';
+  document.getElementById('set-discovery-port').value = eff.discovery_port ?? def.discovery_port ?? '';
+  document.getElementById('set-github-repo').value = eff.github_repo || '';
+  document.getElementById('set-auto-update').checked = eff.auto_update !== false;
+  document.getElementById('set-secret-hint').textContent = settingsState.secretSet
+    ? '当前口令已设置（不在此处回显）。留空即保持不变；改动后其他设备必须用新口令重新接入。'
+    : '当前使用程序内置默认口令，建议改成自己的。';
+}
+
+function renderSettingsStatus(data) {
+  const box = document.getElementById('settings-status');
+  const parts = [];
+  if ((data.needs_restart || []).length) {
+    const names = data.needs_restart.map(f => SETTING_FIELD_LABELS[f] || f).join('、');
+    parts.push(`<strong>已保存，重启节点后生效：</strong>${esc(names)}`);
+  }
+  if ((data.cli_locked || []).length) {
+    const names = data.cli_locked.map(f => SETTING_FIELD_LABELS[f] || f).join('、');
+    parts.push(`这些值由启动命令固定，页面修改不会生效：<span class="mono">${esc(names)}</span>`);
+  }
+  if (parts.length) {
+    box.innerHTML = parts.join('<br>');
+    box.style.display = '';
+  } else {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  }
+  const badge = document.getElementById('settings-node-badge');
+  if (badge) badge.textContent = 'v' + (data.app_version || '-');
+  document.getElementById('settings-file-hint').textContent =
+    data.settings_file ? '设置文件：' + data.settings_file : '';
+}
+
+async function loadSettings() {
+  const result = document.getElementById('settings-result');
+  result.textContent = '正在读取...';
+  try {
+    const r = await fetch('/api/settings', { cache: 'no-store' });
+    const d = await r.json();
+    settingsState.loaded = true;
+    settingsState.effective = d.effective || {};
+    settingsState.defaults = d.defaults || {};
+    settingsState.cliLocked = d.cli_locked || [];
+    settingsState.secretSet = !!d.secret_set;
+    fillSettingsForm();
+    renderSettingsStatus(d);
+    result.textContent = '';
+  } catch (e) {
+    settingsState.loaded = false;
+    result.textContent = '读取失败：' + e;
+  }
+}
+
+function resetSettingsForm() {
+  fillSettingsForm();
+  document.getElementById('settings-result').textContent = '已恢复为当前生效值（未保存）。';
+}
+
+async function saveSettings() {
+  const result = document.getElementById('settings-result');
+  const btn = document.getElementById('btn-save-settings');
+  const confirmSecret = sval('set-confirm-secret');
+  if (!confirmSecret) {
+    result.innerHTML = '<span style="color:var(--red)">请先填写当前房间口令用于授权。</span>';
+    document.getElementById('set-confirm-secret').focus();
+    return;
+  }
+  const httpPort = sportOrNull('set-http-port');
+  const p2pPort = sportOrNull('set-p2p-port');
+  const discPort = sportOrNull('set-discovery-port');
+  const portError = httpPort.error || p2pPort.error || discPort.error;
+  if (portError) {
+    result.innerHTML = `<span style="color:var(--red)">${esc(portError)}</span>`;
+    return;
+  }
+
+  const body = {
+    node_name: sval('set-node-name') || null,
+    secret: sval('set-secret') || null,
+    http_bind: sval('set-http-bind') || null,
+    http_port: httpPort.value,
+    p2p_port: p2pPort.value,
+    discovery_port: discPort.value,
+    auto_update: document.getElementById('set-auto-update').checked,
+    github_repo: sval('set-github-repo') || null,
+    confirm_secret: confirmSecret,
+  };
+
+  btn.disabled = true;
+  result.textContent = '正在保存...';
+  try {
+    const r = await fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) {
+      result.innerHTML = `<span style="color:var(--red)">${esc(d.error || ('保存失败：HTTP ' + r.status))}</span>`;
+      return;
+    }
+    const needs = (d.needs_restart || []).map(f => SETTING_FIELD_LABELS[f] || f);
+    let html = '<span style="color:var(--green)">已写入设置文件。</span>';
+    if (needs.length) {
+      html += `<br>重启节点后生效：<strong>${esc(needs.join('、'))}</strong>`;
+      if (d.restart_hint) html += `<br><span class="mono" style="font-size:11.5px">${esc(d.restart_hint)}</span>`;
+    } else {
+      html += ' 没有需要重启的改动。';
+    }
+    if ((d.warnings || []).length) {
+      html += '<br>' + d.warnings.map(w => esc(w)).join('<br>');
+    }
+    result.innerHTML = html;
+    showToast('设置已保存');
+    settingsState.loaded = false;
+    await loadSettings();
+  } catch (e) {
+    result.innerHTML = `<span style="color:var(--red)">保存失败：${esc(e)}</span>`;
+  } finally {
+    btn.disabled = false;
   }
 }
 

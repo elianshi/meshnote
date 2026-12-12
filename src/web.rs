@@ -1,4 +1,5 @@
 use crate::chain::ChainOverview;
+use crate::config::{save_settings, SettingsOverrides};
 use crate::dag::{ItemKind, MemoPayload};
 use crate::github::GithubReleaseService;
 use crate::p2p::P2pEngine;
@@ -34,6 +35,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/deploy/linux", get(deploy_linux_script))
         .route("/deploy/macos.zip", get(deploy_macos_zip))
         .route("/api/info", get(get_info))
+        .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/peers", get(get_peers).post(add_peer))
         .route("/api/sync", post(trigger_sync))
         .route("/api/updates", get(get_updates))
@@ -1261,4 +1263,343 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Settings (Web UI editable, defaults untouched)
+// ---------------------------------------------------------------------------
+//
+// The compiled-in defaults stay exactly as shipped (bind 0.0.0.0, fixed default
+// passphrase). This endpoint only layers an *optional* override file on top, and
+// an explicit CLI flag / MESHNOTE_* env var still wins over anything saved here.
+
+/// Compares only fields the file actually overrides; `None` means "inherit",
+/// which can never be a pending restart. Fields pinned by an explicit CLI flag
+/// are skipped too: a restart would not change them either, and pretending
+/// otherwise sends the user hunting for a setting that can never apply.
+fn pending_restart(
+    saved: &SettingsOverrides,
+    running: &SettingsOverrides,
+    locked: &[String],
+) -> Vec<String> {
+    fn differs<T: PartialEq>(saved: &Option<T>, running: &Option<T>) -> bool {
+        match saved {
+            Some(v) => running.as_ref() != Some(v),
+            None => false,
+        }
+    }
+    let pinned = |field: &str| locked.iter().any(|f| f == field);
+    let mut out = Vec::new();
+    if differs(&saved.node_name, &running.node_name) && !pinned("node_name") {
+        out.push("node_name".to_string());
+    }
+    if differs(&saved.secret, &running.secret) && !pinned("secret") {
+        out.push("secret".to_string());
+    }
+    if differs(&saved.http_bind, &running.http_bind) && !pinned("http_bind") {
+        out.push("http_bind".to_string());
+    }
+    if differs(&saved.http_port, &running.http_port) && !pinned("http_port") {
+        out.push("http_port".to_string());
+    }
+    if differs(&saved.p2p_port, &running.p2p_port) && !pinned("p2p_port") {
+        out.push("p2p_port".to_string());
+    }
+    if differs(&saved.discovery_port, &running.discovery_port) && !pinned("discovery_port") {
+        out.push("discovery_port".to_string());
+    }
+    if differs(&saved.auto_update, &running.auto_update) && !pinned("auto_update") {
+        out.push("auto_update".to_string());
+    }
+    if differs(&saved.github_repo, &running.github_repo) && !pinned("github_repo") {
+        out.push("github_repo".to_string());
+    }
+    out
+}
+
+fn mask_secret(settings: &SettingsOverrides) -> (SettingsOverrides, bool) {
+    let mut copy = settings.clone();
+    let set = copy.secret.as_ref().is_some_and(|v| !v.trim().is_empty());
+    copy.secret = None;
+    (copy, set)
+}
+
+async fn get_settings(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let cfg = &state.workspace.config;
+    let effective = cfg.effective_settings();
+    let saved = crate::config::load_settings(&cfg.meta_dir);
+    let needs_restart = pending_restart(&saved, &effective, &cfg.cli_locked);
+    let (effective_masked, secret_set) = mask_secret(&effective);
+    let (saved_masked, _) = mask_secret(&saved);
+    Json(serde_json::json!({
+        "effective": effective_masked,
+        "saved": saved_masked,
+        "defaults": mask_secret(&crate::config::compiled_defaults()).0,
+        "secret_set": secret_set,
+        "cli_locked": cfg.cli_locked,
+        "needs_restart": needs_restart,
+        "settings_file": cfg.settings_file.display().to_string(),
+        "app_version": cfg.app_version,
+        "restart_hint": restart_hint(cfg),
+    }))
+}
+
+/// Best-effort human hint for how this process was started, so the page can tell
+/// the user what to run again after changing listen addresses.
+fn restart_hint(cfg: &crate::config::RuntimeConfig) -> String {
+    let mut parts = vec![cfg.app_version.clone()];
+    parts.push(format!("--name '{}'", cfg.node_name));
+    if cfg.cli_locked.iter().any(|f| f == "http_bind") {
+        parts.push(format!("--http-bind {}", cfg.http_bind));
+    }
+    if cfg.cli_locked.iter().any(|f| f == "http_port") {
+        parts.push(format!("--http-port {}", cfg.http_port));
+    }
+    format!("meshnote {}", parts.join(" "))
+}
+
+#[derive(Deserialize, Default)]
+struct SettingsUpdate {
+    #[serde(default)]
+    node_name: Option<String>,
+    /// Empty / absent means "keep the current passphrase unchanged".
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    http_bind: Option<String>,
+    #[serde(default)]
+    http_port: Option<u16>,
+    #[serde(default)]
+    p2p_port: Option<u16>,
+    #[serde(default)]
+    discovery_port: Option<u16>,
+    #[serde(default)]
+    auto_update: Option<bool>,
+    #[serde(default)]
+    github_repo: Option<String>,
+    /// Current passphrase proving the caller is allowed to change the node.
+    /// The Web UI is otherwise unauthenticated, so a settings write must not be
+    /// open to every host on the LAN.
+    #[serde(default)]
+    confirm_secret: Option<String>,
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "ok": false, "error": message.into() })),
+    )
+        .into_response()
+}
+
+fn validate_settings_update(
+    effective: &SettingsOverrides,
+    saved: &SettingsOverrides,
+    locked: &[String],
+    update: SettingsUpdate,
+) -> Result<SettingsOverrides, Vec<String>> {
+    let mut errors: Vec<String> = Vec::new();
+    let mut out = SettingsOverrides::default();
+
+    match update.node_name.as_deref().map(str::trim) {
+        None | Some("") => {}
+        Some(v) => {
+            if v.chars().count() > 64 {
+                errors.push("节点名称最长 64 个字符".to_string());
+            } else if v.chars().any(|c| c.is_control()) {
+                errors.push("节点名称不能包含控制字符".to_string());
+            } else {
+                out.node_name = Some(v.to_string());
+            }
+        }
+    }
+
+    // Blank secret = unchanged. Never let a page save silently drop the
+    // passphrase back to the shipped default.
+    match update.secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => out.secret = saved.secret.clone(),
+        Some(v) => {
+            if v.chars().count() < 8 {
+                errors.push("房间口令至少 8 个字符".to_string());
+            } else if v.chars().count() > 128 {
+                errors.push("房间口令最长 128 个字符".to_string());
+            } else {
+                out.secret = Some(v.to_string());
+            }
+        }
+    }
+
+    match update.http_bind.as_deref().map(str::trim) {
+        None | Some("") => {}
+        Some(v) => match v.parse::<std::net::IpAddr>() {
+            Ok(ip) => out.http_bind = Some(ip.to_string()),
+            Err(_) => errors.push(format!(
+                "监听地址必须是 IP，例如 0.0.0.0（局域网可访问）或 127.0.0.1（仅本机）；收到 {v}"
+            )),
+        },
+    }
+
+    match update.http_port {
+        None => {}
+        Some(0) => errors.push("HTTP 端口不能为 0".to_string()),
+        Some(p) => out.http_port = Some(p),
+    }
+    match update.p2p_port {
+        // 0 is meaningful for P2P: let the OS assign a free port.
+        None => {}
+        Some(p) => out.p2p_port = Some(p),
+    }
+    match update.discovery_port {
+        None => {}
+        Some(0) => errors.push("发现端口不能为 0".to_string()),
+        Some(p) => out.discovery_port = Some(p),
+    }
+
+    out.auto_update = update.auto_update;
+
+    match update.github_repo.as_deref().map(str::trim) {
+        None | Some("") => {}
+        Some(v) => {
+            let parts: Vec<&str> = v.split('/').collect();
+            if parts.len() != 2 || parts.iter().any(|p| p.trim().is_empty()) {
+                errors.push(format!("GitHub 仓库格式应为 owner/repo，收到 {v}"));
+            } else if v.chars().any(char::is_whitespace) {
+                errors.push("GitHub 仓库不能包含空格".to_string());
+            } else {
+                out.github_repo = Some(v.to_string());
+            }
+        }
+    }
+
+    // Any value pinned by an explicit CLI flag cannot be overridden here; say so
+    // instead of writing a file that would be ignored on next start.
+    let string_fields: [(&str, Option<&str>, Option<&str>); 4] = [
+        ("node_name", out.node_name.as_deref(), effective.node_name.as_deref()),
+        ("secret", out.secret.as_deref(), effective.secret.as_deref()),
+        ("http_bind", out.http_bind.as_deref(), effective.http_bind.as_deref()),
+        ("github_repo", out.github_repo.as_deref(), effective.github_repo.as_deref()),
+    ];
+    for (field, wanted, running) in string_fields {
+        // `None` means "leave this to the default", which cannot conflict with a
+        // pinned flag — only an actual value that differs does.
+        if locked.iter().any(|f| f == field) && wanted.is_some() && wanted != running {
+            errors.push(format!("{field} 已由命令行参数固定，请修改启动参数而不是这里"));
+        }
+    }
+    let port_fields: [(&str, Option<u16>, Option<u16>); 3] = [
+        ("http_port", out.http_port, effective.http_port),
+        ("p2p_port", out.p2p_port, effective.p2p_port),
+        ("discovery_port", out.discovery_port, effective.discovery_port),
+    ];
+    for (field, wanted, running) in port_fields {
+        if locked.iter().any(|f| f == field) && wanted.is_some() && wanted != running {
+            errors.push(format!("{field} 已由命令行参数固定，请修改启动参数而不是这里"));
+        }
+    }
+    if locked.iter().any(|f| f == "auto_update") && out.auto_update != effective.auto_update {
+        errors.push("自动更新已由命令行参数（--no-auto-update）固定".to_string());
+    }
+
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
+    }
+}
+
+async fn update_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(update): Json<SettingsUpdate>,
+) -> Response {
+    let cfg = &state.workspace.config;
+
+    let provided = headers
+        .get("x-meshnote-secret")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    // The page posts the passphrase in the body; a header is accepted too so the
+    // endpoint is usable from curl without putting the secret in the JSON.
+    let provided = if provided.is_empty() {
+        update.confirm_secret.as_deref().unwrap_or_default()
+    } else {
+        provided
+    };
+    if !ct_eq(provided, &cfg.secret) {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "需要提供当前房间口令才能修改配置",
+        );
+    }
+
+    let effective = cfg.effective_settings();
+    let saved_before = crate::config::load_settings(&cfg.meta_dir);
+    let next = match validate_settings_update(
+        &effective,
+        &saved_before,
+        &cfg.cli_locked,
+        update,
+    ) {
+        Ok(next) => next,
+        Err(errors) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": errors.join("；"), "errors": errors })),
+            )
+                .into_response()
+        }
+    };
+
+    if let Err(err) = save_settings(&cfg.meta_dir, &next) {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("写入设置失败：{err}"),
+        );
+    }
+
+    let needs_restart = pending_restart(&next, &effective, &cfg.cli_locked);
+    let mut warnings = Vec::new();
+    if needs_restart.iter().any(|f| f == "secret") {
+        warnings.push(
+            "房间口令已修改：重启后生效，其他设备必须用新口令重新接入，旧设备会连不上。".to_string(),
+        );
+    }
+    if needs_restart
+        .iter()
+        .any(|f| f == "http_bind" || f == "http_port")
+    {
+        warnings.push(format!(
+            "监听地址已修改：重启后请用 http://{}:{} 访问（当前仍是 {}:{}）。",
+            next.http_bind.as_deref().unwrap_or(&cfg.http_bind),
+            next.http_port.unwrap_or(cfg.http_port),
+            cfg.http_bind,
+            cfg.http_port
+        ));
+    }
+    if needs_restart.iter().any(|f| f == "p2p_port" || f == "discovery_port") {
+        warnings.push("端口已修改：重启后局域网其他设备需重新发现本节点。".to_string());
+    }
+
+    let (saved_masked, _) = mask_secret(&next);
+    Json(serde_json::json!({
+        "ok": true,
+        "saved": saved_masked,
+        "needs_restart": needs_restart,
+        "warnings": warnings,
+        "settings_file": cfg.settings_file.display().to_string(),
+        "restart_hint": restart_hint(cfg),
+    }))
+    .into_response()
 }
