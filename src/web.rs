@@ -379,12 +379,26 @@ if [ "$OS" = "macos" ]; then
   fi
 fi
 
+# pkill -f "$BIN" only kills instances of THIS path; an older node installed
+# elsewhere (e.g. ~/.local/bin/meshnote) still holds port 8765 and the new
+# binary dies with "Address already in use" while the script reports success.
+# Kill by port instead, then verify the new process actually holds it.
+PORT=8765
+for pid in $(lsof -ti :$PORT 2>/dev/null || true); do
+  kill "$pid" 2>/dev/null || true
+done
 pkill -f "$BIN" 2>/dev/null || true
 sleep 0.4
 nohup "$BIN" --wait-bind --secret '{secret}' --peer '{peer_addr}' >/tmp/meshnote.log 2>&1 &
+NEW_PID=$!
 sleep 1.5
-if ! pgrep -f "$BIN" >/dev/null 2>&1; then
+if ! kill -0 "$NEW_PID" 2>/dev/null; then
   echo "[MeshNote] Service failed to start. Log:"
+  tail -n 30 /tmp/meshnote.log 2>/dev/null || true
+  exit 1
+fi
+if ! lsof -ti :$PORT 2>/dev/null | grep -qx "$NEW_PID"; then
+  echo "[MeshNote] Port $PORT is still held by another process. Log:"
   tail -n 30 /tmp/meshnote.log 2>/dev/null || true
   exit 1
 fi
@@ -433,15 +447,32 @@ $BinPath = Join-Path $InstallDir "meshnote.exe"
 
 Write-Host "[MeshNote] Downloading $Platform from {http_base}..."
 Invoke-WebRequest -Uri "{http_base}/api/install/download?platform=$Platform" -OutFile "$BinPath.tmp" -UseBasicParsing
+
+# Kill by port, not by process name: an older node installed elsewhere (e.g.
+# a different directory, or without --wait-bind) still holds 8765 and the new
+# binary would die with "Address already in use" while this reports success.
+$Port = 8765
+Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+  ForEach-Object {{ Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }}
 Get-Process -Name "meshnote" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 Move-Item -Force "$BinPath.tmp" $BinPath
 
-$Args = @('--secret', '{secret}', '--peer', '{peer_addr}')
-Start-Process -FilePath $BinPath -ArgumentList $Args -WindowStyle Minimized
-Start-Sleep -Seconds 1
-Write-Host "[MeshNote] Started and syncing with {peer_addr} -> http://127.0.0.1:8765"
-Start-Process "http://127.0.0.1:8765"
+$Args = @('--wait-bind', '--secret', '{secret}', '--peer', '{peer_addr}')
+$Proc = Start-Process -FilePath $BinPath -ArgumentList $Args -WindowStyle Minimized -PassThru
+Start-Sleep -Seconds 2
+if ($Proc.HasExited) {{
+  Write-Host "[MeshNote] Service failed to start (exit $($Proc.ExitCode))."
+  exit 1
+}}
+$Listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+  Where-Object {{ $_.OwningProcess -eq $Proc.Id }}
+if (-not $Listener) {{
+  Write-Host "[MeshNote] Port $Port is still held by another process."
+  exit 1
+}}
+Write-Host "[MeshNote] Started and syncing with {peer_addr} -> http://127.0.0.1:$Port"
+Start-Process "http://127.0.0.1:$Port"
 "#,
         http_base = http_base,
         secret = secret,
@@ -530,12 +561,25 @@ if command -v codesign >/dev/null 2>&1; then
   codesign -v "$BIN" >/dev/null 2>&1 || codesign -s - --force "$BIN" >/dev/null 2>&1 || true
 fi
 
+# pkill -f "$BIN" only kills instances of THIS path; an older node installed
+# elsewhere (e.g. ~/.local/bin/meshnote) still holds port 8765 and the new
+# binary dies with "Address already in use". Kill by port, then verify.
+PORT=8765
+for pid in $(lsof -ti :$PORT 2>/dev/null || true); do
+  kill "$pid" 2>/dev/null || true
+done
 pkill -f "$BIN" 2>/dev/null || true
 sleep 0.4
 nohup "$BIN" --wait-bind --secret '{secret}' --peer '{peer_addr}' >/tmp/meshnote.log 2>&1 &
+NEW_PID=$!
 sleep 1.5
-if ! pgrep -f "$BIN" >/dev/null 2>&1; then
+if ! kill -0 "$NEW_PID" 2>/dev/null; then
   echo "[MeshNote] 本地服务启动失败，日志如下："
+  tail -n 30 /tmp/meshnote.log 2>/dev/null || true
+  exit 1
+fi
+if ! lsof -ti :$PORT 2>/dev/null | grep -qx "$NEW_PID"; then
+  echo "[MeshNote] 端口 $PORT 仍被其他进程占用，日志如下："
   tail -n 30 /tmp/meshnote.log 2>/dev/null || true
   exit 1
 fi
