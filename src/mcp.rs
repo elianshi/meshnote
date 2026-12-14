@@ -7,7 +7,7 @@
 //! object per line on stdin/stdout; logs go to stderr only.
 
 use crate::workspace::WorkspaceManager;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -591,6 +591,46 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("memo not found"));
+    }
+
+    /// main.rs already runs initialize_and_reconcile before serve_stdio; the
+    /// double run must not create a second commit for unchanged files.
+    #[tokio::test]
+    async fn double_reconcile_does_not_duplicate_chain_commits() {
+        let dir = TempDir::new().unwrap();
+        let ws = WorkspaceManager::open(make_test_config(&dir)).unwrap();
+        fs::create_dir_all(dir.path().join("shared").join("notes")).unwrap();
+        fs::write(dir.path().join("shared").join("notes").join("a.txt"), "disk edit\n").unwrap();
+        let chain_node_count = || async {
+            let chain = ws.chain.read().await;
+            chain.active_blob_for_item("file:notes/a.txt").unwrap().1
+        };
+
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_files\"}}\n";
+        let mut out1: Vec<u8> = Vec::new();
+        {
+            let ws1 = Arc::clone(&ws);
+            serve_stdio(ws1, input.as_bytes(), &mut out1).await.unwrap();
+        }
+        let deleted_after_first = chain_node_count().await;
+        let mut out2: Vec<u8> = Vec::new();
+        {
+            let ws2 = Arc::clone(&ws);
+            serve_stdio(ws2, input.as_bytes(), &mut out2).await.unwrap();
+        }
+        let deleted_after_second = chain_node_count().await;
+        assert_eq!(
+            deleted_after_first, deleted_after_second,
+            "second serve_stdio (second reconcile) must be a no-op for an unchanged file"
+        );
+        let first_line = out2
+            .split(|b| *b == b'\n')
+            .find(|l| !l.is_empty())
+            .expect("one response line");
+        let resp2: Value = serde_json::from_slice(first_line).unwrap();
+        let text2 = resp2["result"]["content"][0]["text"].as_str().unwrap();
+        let files2: Vec<Value> = serde_json::from_str(text2).unwrap();
+        assert_eq!(files2.len(), 1, "file must still be visible: {:?}", out2);
     }
 
     #[tokio::test]
