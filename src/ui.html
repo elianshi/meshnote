@@ -2256,6 +2256,31 @@ dialog.modal::backdrop {
 </dialog>
 
 <!-- CONFIRMATION MODAL -->
+
+<!-- REGISTER REF MODAL -->
+<dialog id="ref-modal" class="modal modal-sm" closedby="any" aria-labelledby="ref-modal-title">
+  <div class="modal-header">
+    <h1 id="ref-modal-title" class="modal-title">引用本机文件</h1>
+    <button type="button" class="ghost icon-only" aria-label="关闭窗口" onclick="closeDialog('ref-modal')">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+  </div>
+  <div class="modal-body">
+    <div style="display:flex;flex-direction:column;gap:6px">
+      <label for="ref-rel-path" style="font-size:12.5px;font-weight:500;color:var(--text-secondary)">共享路径（相对路径）</label>
+      <input id="ref-rel-path" type="text" placeholder="例如：movies/big.mkv" />
+    </div>
+    <div style="display:flex;flex-direction:column;gap:6px">
+      <label for="ref-source-path" style="font-size:12.5px;font-weight:500;color:var(--text-secondary)">源文件绝对路径</label>
+      <input id="ref-source-path" type="text" placeholder="例如：/Users/me/Movies/big.mkv" />
+      <div class="muted" style="font-size:11.5px">浏览器通常拿不到绝对路径（Chrome 已移除 file.path），请粘贴或确认源文件的完整路径。内容不会被复制，只登记元数据。</div>
+    </div>
+  </div>
+  <div class="modal-footer">
+    <button type="button" onclick="closeDialog('ref-modal')">取消</button>
+    <button type="button" class="primary" onclick="submitRefModal()">登记引用</button>
+  </div>
+</dialog>
 <dialog id="confirm-dialog" class="modal modal-sm" closedby="any" aria-labelledby="confirm-title">
   <div class="modal-header">
     <h1 id="confirm-title" class="modal-title">确认操作</h1>
@@ -3125,7 +3150,7 @@ function renderFiles() {
       <td style="text-align:right;white-space:nowrap">
         <div class="row-actions">
           ${!f.deleted && f.is_text ? `<button type="button" class="sm" data-file-action="edit" data-path="${esc(f.rel_path)}">编辑</button>` : ''}
-          ${!f.deleted && f.referenced ? `<a class="btn sm" href="/api/files/stream?path=${encodeURIComponent(f.rel_path)}" download>下载</a>` : ''}
+          ${!f.deleted && f.referenced ? `<button type="button" class="btn sm" data-file-action="stream" data-path="${esc(f.rel_path)}" data-size="${f.size}">下载</button>` : ''}
           ${!f.deleted && !f.referenced ? `<a class="btn sm" href="/api/files/download?path=${encodeURIComponent(f.rel_path)}" download>下载</a>` : ''}
           <button type="button" class="sm ${f.conflicted ? 'warn' : ''}" data-file-action="dag" data-item-key="${esc(f.item_key)}">历史</button>
           ${!f.deleted ? `<button type="button" class="danger sm" data-file-action="delete" data-path="${esc(f.rel_path)}">删除</button>` : ''}
@@ -3142,7 +3167,45 @@ document.getElementById('files-tbody').addEventListener('click', e => {
   if (action === 'edit') openEditTextFile(btn.dataset.path);
   else if (action === 'dag') openDagModal(btn.dataset.itemKey);
   else if (action === 'delete') confirmDeleteFile(btn.dataset.path);
+  else if (action === 'stream') downloadReferencedFile(btn.dataset.path, Number(btn.dataset.size) || 0);
 });
+
+// 引用文件分段下载：8MiB/段（小于 P2P wire 帧 16MiB 上限），fetch + Range
+// 逐段拉取拼接，失败可从头重试；不再依赖一次无 Range 的全量请求。
+const REF_DOWNLOAD_SEGMENT = 8 * 1024 * 1024;
+
+async function downloadReferencedFile(relPath, totalSize) {
+  const url = '/api/files/stream?path=' + encodeURIComponent(relPath);
+  const chunks = [];
+  let offset = 0;
+  try {
+    while (true) {
+      const end = totalSize > 0 ? Math.min(offset + REF_DOWNLOAD_SEGMENT, totalSize) - 1 : offset + REF_DOWNLOAD_SEGMENT - 1;
+      const headers = totalSize > 0 ? { Range: `bytes=${offset}-${end}` } : {};
+      const res = await fetch(url, { headers });
+      if (!res.ok && res.status !== 206) throw new Error(await res.text() || res.statusText);
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength === 0) break;
+      chunks.push(new Uint8Array(buf));
+      offset += buf.byteLength;
+      if (res.status !== 206) break; // 服务端不支持 Range：一次已给全量
+      if (totalSize > 0 && offset >= totalSize) break;
+      if (buf.byteLength < REF_DOWNLOAD_SEGMENT && totalSize === 0) break;
+    }
+  } catch (e) {
+    showToast(`下载 ${relPath} 失败：` + e.message);
+    return;
+  }
+  const blob = new Blob(chunks);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = relPath.split('/').pop() || 'file';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  showToast(`已下载 ${relPath}（${fmtBytes(blob.size)}）`);
+}
 
 async function handleFilePicker(fileList) {
   if (!fileList || fileList.length === 0) return;
@@ -3160,29 +3223,62 @@ async function handleFilePicker(fileList) {
   }
 }
 
-// 引用式登记：浏览器 <input type=file> 拿得到 file.name 与 size，但拿得到
-// 绝对路径要靠 webkitRelativePath 或用户输入；这里用 path 提示词兜底，
-// 后端 /api/files/register 只存元数据不读内容。
+// 引用式登记：Chrome 79+ 移除了 file.path，浏览器给不了绝对路径，
+// 所以弹登记框让用户确认/粘贴源文件绝对路径；后端 /api/files/register
+// 只存元数据不读内容。多文件时逐个登记（共享路径自动加子目录前缀）。
+const refQueue = { files: [], index: 0 };
+
 async function handleRefPicker(fileList) {
   if (!fileList || fileList.length === 0) return;
-  const folder = document.getElementById('upload-folder').value.trim();
-  let ok = 0;
-  for (const f of fileList) {
-    const abs = f.path || f.name;
-    const rel = folder ? `${folder}/${f.name}` : f.name;
-    try {
-      await api('/api/files/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: rel, source_path: abs }),
-      });
-      ok += 1;
-    } catch (e) {
-      showToast(`引用 ${f.name} 失败：` + e.message);
-    }
-  }
-  if (ok > 0) showToast(`已登记 ${ok} 个引用文件（仅元数据）`);
+  refQueue.files = Array.from(fileList);
+  refQueue.index = 0;
+  showRefModalForNext();
   document.getElementById('register-ref-input').value = '';
+}
+
+function showRefModalForNext() {
+  const f = refQueue.files[refQueue.index];
+  if (!f) return;
+  const folder = document.getElementById('upload-folder').value.trim();
+  const rel = folder ? `${folder}/${f.name}` : f.name;
+  document.getElementById('ref-rel-path').value = rel;
+  // f.path 只在旧版 Chromium/Edge 存在；缺失时退到文件名，用户自行粘贴完整路径。
+  document.getElementById('ref-source-path').value = f.path || f.name;
+  const more = refQueue.files.length > 1 ? `（第 ${refQueue.index + 1}/${refQueue.files.length} 个）` : '';
+  document.getElementById('ref-modal-title').textContent = `引用本机文件 ${more}`;
+  openDialog('ref-modal');
+  document.getElementById('ref-source-path').focus();
+}
+
+async function submitRefModal() {
+  const f = refQueue.files[refQueue.index];
+  if (!f) return;
+  const rel = document.getElementById('ref-rel-path').value.trim();
+  const abs = document.getElementById('ref-source-path').value.trim();
+  if (!rel || !abs) {
+    showToast('请填写共享路径与源文件绝对路径');
+    return;
+  }
+  try {
+    await api('/api/files/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: rel, source_path: abs }),
+    });
+    showToast(`已登记引用：${rel}（仅元数据）`);
+  } catch (e) {
+    showToast(`引用 ${f.name} 失败：` + e.message);
+    closeDialog('ref-modal');
+    refQueue.index = refQueue.files.length;
+    await refreshAll();
+    return;
+  }
+  refQueue.index += 1;
+  if (refQueue.index < refQueue.files.length) {
+    showRefModalForNext();
+    return;
+  }
+  closeDialog('ref-modal');
   await refreshAll();
 }
 

@@ -1084,38 +1084,153 @@ async fn stream_file_ref(
         None => (0, record.size.saturating_sub(1)),
     };
     let length = end_inclusive.saturating_sub(start).saturating_add(1);
+    let partial = range_spec.is_some();
 
     let cfg = &state.workspace.config;
-    let data: Vec<u8> = if record.source_node_id == cfg.node_id {
-        crate::p2p::read_file_range(&record.source_path, start, length)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .data
-    } else {
-        // Remote source: find the peer address of the registered node.
-        let peer_addr = {
-            let peers = state.p2p.list_peers().await;
-            peers
-                .into_iter()
-                .find(|p| p.node_id == record.source_node_id)
-                .map(|p| p.addr)
+    if record.source_node_id == cfg.node_id {
+        // Local source: stream straight from the registered path — a 20GB file
+        // never becomes one Vec in memory. ReaderStream pumps the std File in
+        // its own chunks; take() bounds it to the requested length.
+        let mut reader = std::fs::File::open(&record.source_path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        use std::io::Seek;
+        if start > 0 {
+            reader
+                .seek(std::io::SeekFrom::Start(start))
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        // std::fs::File is a sync reader: ReaderStream pumps it on a blocking
+        // pool. Seek already positioned the reader at `start`; BoundedSyncRead
+        // caps the stream at the requested length.
+        let bounded = BoundedSyncRead {
+            inner: std::io::BufReader::new(reader),
+            left: length,
         };
-        let Some(addr) = peer_addr.filter(|a| !a.is_empty()) else {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "源离线不可下载".to_string(),
-            ));
-        };
-        state
-            .p2p
-            .fetch_file_range(&addr, &clean, start, length)
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
-            .data
-    };
+        let body = Body::from_stream(tokio_util::io::ReaderStream::new(bounded));
+        return Ok(streaming_response(
+            &clean,
+            body,
+            length,
+            record.size,
+            (start, end_inclusive),
+            partial,
+        ));
+    }
 
-    let partial = range_spec.is_some();
+    // Remote source: find the peer address of the registered node.
+    let peer_addr = {
+        let peers = state.p2p.list_peers().await;
+        peers
+            .into_iter()
+            .find(|p| p.node_id == record.source_node_id)
+            .map(|p| p.addr)
+    };
+    let Some(addr) = peer_addr.filter(|a| !a.is_empty()) else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "源离线不可下载".to_string(),
+        ));
+    };
+    let data = state
+        .p2p
+        .fetch_file_range(&addr, &clean, start, length)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
+        .data;
     let resp = range_response(&clean, data, record.size, (start, end_inclusive), partial);
     Ok(resp)
+}
+
+/// Sync Read adapter that stops after `left` bytes (std::io::Read::take's
+/// generic output trips type inference inside ReaderStream::new).
+struct BoundedSyncRead<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for BoundedSyncRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        self.left = self.left.saturating_sub(n as u64);
+        Ok(n)
+    }
+}
+
+/// tokio's AsyncRead bridge for the sync bounded reader: ReaderStream wants
+/// AsyncRead, and spawn_blocking-free bridging is exactly what tokio's
+/// impl AsyncRead for sync readers via `tokio::io::unblock`-style adapters do.
+/// Simplest correct path: make BoundedSyncRead itself AsyncRead through
+/// tokio_util's SyncReadAdapter-style manual impl.
+impl<R: std::io::Read + Unpin> tokio::io::AsyncRead for BoundedSyncRead<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.left == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let mut tmp = vec![0u8; buf.remaining().min(64 * 1024)];
+        match std::io::Read::read(&mut self.inner, &mut tmp) {
+            Ok(0) => std::task::Poll::Ready(Ok(())),
+            Ok(n) => {
+                buf.put_slice(&tmp[..n]);
+                self.left = self.left.saturating_sub(n as u64);
+                std::task::Poll::Ready(Ok(()))
+            }
+            Err(e) => std::task::Poll::Ready(Err(e)),
+        }
+    }
+}
+
+/// Build a Response whose body streams `data` (a stream of byte chunks) with
+/// the same Content-Length/Content-Range/Accept-Ranges semantics as
+/// range_response, but without holding the payload in memory.
+fn streaming_response(
+    clean: &str,
+    body: Body,
+    content_len: u64,
+    total: u64,
+    span: (u64, u64),
+    partial: bool,
+) -> Response {
+    let mime = mime_guess::from_path(clean).first_or_octet_stream();
+    let filename = std::path::Path::new(clean)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let len_header = format!("{}", content_len);
+    let builder = if partial {
+        Response::builder().status(StatusCode::PARTIAL_CONTENT)
+    } else {
+        Response::builder()
+    };
+    let mut resp = builder.body(body).unwrap_or_else(|_| Response::new(Body::empty()));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime.as_ref())
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    let disp = format!("attachment; filename=\"{}\"", filename.replace('"', "_"));
+    if let Ok(val) = HeaderValue::from_str(&disp) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&len_header) {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, val);
+    }
+    resp.headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if partial {
+        let (s, e) = span;
+        let v = format!("bytes {}-{}/{}", s, e, total);
+        if let Ok(val) = HeaderValue::from_str(&v) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, val);
+        }
+    }
+    resp
 }
 
 fn range_response(

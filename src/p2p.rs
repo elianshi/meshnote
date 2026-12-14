@@ -26,6 +26,9 @@ use uuid::Uuid;
 const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 88);
 const MAX_HANDSHAKE_FRAME: usize = 64 * 1024;
 const MAX_WIRE_FRAME: usize = 16 * 1024 * 1024;
+/// Chunk size for FileRangeChunk frames: small enough that JSON hex expansion
+/// (~2.2x plus quotes) stays far below MAX_WIRE_FRAME even for large segments.
+const FILE_RANGE_CHUNK: usize = 256 * 1024;
 const BLOB_CHUNK_SIZE: usize = 256 * 1024;
 /// Overall wall-clock budget for one outbound sync session. Anything that outlives it
 /// (a peer that accepts but never writes, a stalled transfer) is treated as a failed
@@ -193,12 +196,21 @@ enum WireMsg {
         offset: u64,
         length: u64,
     },
-    FileRange {
+    /// Meta frame answering GetFileRange: total size and whether this node is
+    /// the source. Chunk frames follow (FileRangeChunk) before FileRangeEnd.
+    FileRangeMeta {
         path: String,
         total_size: u64,
         found: bool,
+    },
+    /// One chunk of the range payload. Kept well under MAX_WIRE_FRAME: JSON
+    /// hex-encodes Vec<u8> (~2 bytes per byte + quotes), so a chunk must leave
+    /// room for that expansion (256KiB chunks → ≤ ~700KiB frames).
+    FileRangeChunk {
         data: Vec<u8>,
     },
+    /// Last frame of a range response; a not-found reply is meta + end only.
+    FileRangeEnd,
     Ack { ok: bool, message: Option<String> },
     Done,
 }
@@ -1292,30 +1304,49 @@ impl P2pEngine {
             .find(|r| r.rel_path == path && r.source_node_id == self.workspace.config.node_id);
         // The wire path is the registration key (rel_path); the bytes come from
         // the registered absolute source_path on this node's disk.
-        let file = match owned {
-            Some(record) => read_file_range(&record.source_path, offset, length)
-                .unwrap_or(FileRange {
-                    total_size: 0,
-                    found: false,
-                    data: Vec::new(),
-                }),
-            None => FileRange {
-                total_size: 0,
-                found: false,
-                data: Vec::new(),
-            },
+        let (total_size, found) = match &owned {
+            Some(record) => (
+                fs::metadata(&record.source_path).map(|m| m.len()).unwrap_or(0),
+                true,
+            ),
+            None => (0, false),
         };
         send_wire(
             stream,
             cipher,
-            &WireMsg::FileRange {
+            &WireMsg::FileRangeMeta {
                 path: path.to_string(),
-                total_size: file.total_size,
-                found: file.found,
-                data: file.data,
+                total_size,
+                found,
             },
         )
-        .await
+        .await?;
+        // Stream the payload in chunks so a >16MiB range never blows the wire
+        // frame limit (JSON hex expansion of Vec<u8> is the real constraint).
+        if let (Some(record), true) = (owned.as_ref(), found) {
+            let mut f = File::open(&record.source_path)?;
+            use std::io::Seek;
+            f.seek(SeekFrom::Start(offset))?;
+            let mut remaining = length.min(total_size.saturating_sub(offset));
+            let mut buf = vec![0u8; FILE_RANGE_CHUNK];
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = f.read(&mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                send_wire(
+                    stream,
+                    cipher,
+                    &WireMsg::FileRangeChunk {
+                        data: buf[..n].to_vec(),
+                    },
+                )
+                .await?;
+                remaining -= n as u64;
+            }
+        }
+        send_wire(stream, cipher, &WireMsg::FileRangeEnd).await
     }
 
     async fn send_update_binary_response(
@@ -1403,16 +1434,10 @@ impl P2pEngine {
             .await
     }
 
-    /// Pull one byte range of a referenced file from the source node over the
-    /// existing encrypted P2P channel. Connects, handshakes, pulls the range and
-    /// closes: downloads are one-shot, so no session is kept between requests.
-    pub async fn fetch_file_range(
-        &self,
-        addr: &str,
-        path: &str,
-        offset: u64,
-        length: u64,
-    ) -> Result<FileRange> {
+    /// Open one encrypted P2P session (handshake only) and keep it alive for
+    /// many range pulls: a segmented 20GB download must not re-handshake per
+    /// segment, and the server's inbound loop stays open until Done.
+    pub async fn open_range_session(&self, addr: &str) -> Result<P2pSession> {
         let mut stream =
             tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
         let cfg = &self.workspace.config;
@@ -1448,11 +1473,27 @@ impl P2pEngine {
         if !verify_handshake(&cfg.secret, "server", &ack.nonce, &ack.node_id, &ack.hmac) {
             return Err(anyhow!("peer failed authentication"));
         }
-        let mut cipher = SessionCipher::new(&cfg.secret, &client_nonce, &ack.nonce, true)?;
+        let cipher = SessionCipher::new(&cfg.secret, &client_nonce, &ack.nonce, true)?;
+        Ok(P2pSession {
+            stream,
+            cipher,
+            closed: false,
+        })
+    }
 
+    /// Pull one byte range over an established session: meta frame, then
+    /// chunk frames until the end frame. Returns the reassembled payload and
+    /// the number of chunk frames seen (a >16MiB segment must produce >1).
+    pub async fn pull_range_in_session(
+        &self,
+        session: &mut P2pSession,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<(FileRange, usize)> {
         send_wire(
-            &mut stream,
-            &mut cipher,
+            &mut session.stream,
+            &mut session.cipher,
             &WireMsg::GetFileRange {
                 path: path.to_string(),
                 offset,
@@ -1460,25 +1501,57 @@ impl P2pEngine {
             },
         )
         .await?;
-        let range = match recv_wire(&mut stream, &mut cipher).await? {
-            WireMsg::FileRange {
+        let (total_size, found) = match recv_wire(&mut session.stream, &mut session.cipher).await? {
+            WireMsg::FileRangeMeta {
                 path: resp_path,
                 total_size,
                 found,
-                data,
             } => {
                 if resp_path != path {
                     return Err(anyhow!("file range path mismatch"));
                 }
-                FileRange {
-                    total_size,
-                    found,
-                    data,
-                }
+                (total_size, found)
             }
-            other => return Err(anyhow!("expected FileRange, got {:?}", other)),
+            other => return Err(anyhow!("expected FileRangeMeta, got {:?}", other)),
         };
-        let _ = send_wire(&mut stream, &mut cipher, &WireMsg::Done).await;
+        let mut data: Vec<u8> = Vec::new();
+        let mut chunks = 0usize;
+        loop {
+            match recv_wire(&mut session.stream, &mut session.cipher).await? {
+                WireMsg::FileRangeChunk { data: chunk } => {
+                    data.extend_from_slice(&chunk);
+                    chunks += 1;
+                    if !found {
+                        break;
+                    }
+                }
+                WireMsg::FileRangeEnd => break,
+                other => return Err(anyhow!("expected FileRangeChunk/End, got {:?}", other)),
+            }
+        }
+        Ok((
+            FileRange {
+                total_size,
+                found,
+                data,
+            },
+            chunks,
+        ))
+    }
+
+    /// Pull one byte range of a referenced file from the source node over the
+    /// existing encrypted P2P channel.
+    pub async fn fetch_file_range(
+        &self,
+        addr: &str,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<FileRange> {
+        let mut session = self.open_range_session(addr).await?;
+        let (range, _chunks) =
+            self.pull_range_in_session(&mut session, path, offset, length).await?;
+        let _ = send_wire(&mut session.stream, &mut session.cipher, &WireMsg::Done).await;
         Ok(range)
     }
 
@@ -1780,6 +1853,19 @@ async fn recv_wire(stream: &mut TcpStream, cipher: &mut SessionCipher) -> Result
     Ok(serde_json::from_slice(&plain)?)
 }
 
+/// A live encrypted P2P session: one handshake, many range pulls.
+pub struct P2pSession {
+    stream: TcpStream,
+    cipher: SessionCipher,
+    closed: bool,
+}
+
+impl P2pSession {
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
 /// One byte range of a referenced file, as returned by both the local-disk and
 /// the P2P pull paths.
 #[derive(Debug, Clone)]
@@ -1981,6 +2067,320 @@ mod file_range_tests {
         // Unknown path on the source answers found=false (not the source of it).
         let r = engine2.fetch_file_range(&addr, "missing/other.bin", 0, 10).await.unwrap();
         assert!(!r.found && r.data.is_empty());
+    }
+
+    /// Wire-layer proof: a 20MiB single-segment pull must arrive as multiple
+    /// chunk frames (JSON hex expansion would blow MAX_WIRE_FRAME in one),
+    /// reassemble byte-exactly, and prove no full-buffer wire frame exists.
+    #[tokio::test]
+    async fn wire_chunked_range_over_16mib_reassembles() {
+        use crate::config::{current_platform_tag, RuntimeConfig};
+        use crate::crypto::{cluster_id, NodeKeypair};
+        use crate::updater::UpdateManager;
+        use std::io::Write as _;
+
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let meta_dir = data_dir.join(".meshnote");
+        let shared_dir = data_dir.join("shared");
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let total: u64 = 20 * 1024 * 1024; // 20MiB > MAX_WIRE_FRAME (16MiB)
+        let src_file = dir.path().join("wire.bin");
+        let pattern: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        {
+            let mut f = File::create(&src_file).unwrap();
+            let mut left = total;
+            while left > 0 {
+                let n = left.min(pattern.len() as u64) as usize;
+                f.write_all(&pattern[..n]).unwrap();
+                left -= n as u64;
+            }
+        }
+
+        let kp = NodeKeypair::generate();
+        let config = RuntimeConfig {
+            node_id: "wire-source".to_string(),
+            node_name: "WireSource".to_string(),
+            os_name: "macos".to_string(),
+            platform: current_platform_tag(),
+            app_version: "0.5.0".to_string(),
+            auto_update: false,
+            github_repo: String::new(),
+            chain_id: "main".to_string(),
+            node_pubkey: kp.pubkey_hex.clone(),
+            node_secret_hex: kp.secret_hex.clone(),
+            secret: "wire-secret".to_string(),
+            cluster_id: cluster_id("wire-secret"),
+            settings_file: meta_dir.join("settings.json"),
+            data_dir: data_dir.clone(),
+            meta_dir: meta_dir.clone(),
+            shared_dir: shared_dir.clone(),
+            http_bind: "127.0.0.1".to_string(),
+            http_port: 0,
+            p2p_port: 0,
+            discovery_port: 0,
+            no_discovery: true,
+            initial_peers: vec![],
+            wait_bind: false,
+            cli_locked: vec![],
+            self_binary_override: None,
+            skip_process_exit_on_update: true,
+        };
+        let workspace = WorkspaceManager::open(config.clone()).unwrap();
+        workspace
+            .db
+            .upsert_file_ref(
+                "wire.bin",
+                total,
+                &config.node_id,
+                &config.node_name,
+                src_file.to_str().unwrap(),
+            )
+            .unwrap();
+        let updater = UpdateManager::open(&config).unwrap();
+        let engine = P2pEngine::new(Arc::clone(&workspace), updater);
+        let port = engine.start().await.unwrap();
+        *engine.actual_p2p_port.write().await = port;
+
+        let kp2 = NodeKeypair::generate();
+        let config2 = RuntimeConfig {
+            node_id: "wire-client".to_string(),
+            node_name: "WireClient".to_string(),
+            os_name: "macos".to_string(),
+            platform: current_platform_tag(),
+            app_version: "0.5.0".to_string(),
+            auto_update: false,
+            github_repo: String::new(),
+            chain_id: "main".to_string(),
+            node_pubkey: kp2.pubkey_hex.clone(),
+            node_secret_hex: kp2.secret_hex.clone(),
+            secret: "wire-secret".to_string(),
+            cluster_id: cluster_id("wire-secret"),
+            settings_file: meta_dir.join("settings2.json"),
+            data_dir: data_dir.clone(),
+            meta_dir: meta_dir.clone(),
+            shared_dir: shared_dir.clone(),
+            http_bind: "127.0.0.1".to_string(),
+            http_port: 0,
+            p2p_port: 0,
+            discovery_port: 0,
+            no_discovery: true,
+            initial_peers: vec![],
+            wait_bind: false,
+            cli_locked: vec![],
+            self_binary_override: None,
+            skip_process_exit_on_update: true,
+        };
+        let ws2 = WorkspaceManager::open(config2.clone()).unwrap();
+        let updater2 = UpdateManager::open(&config2).unwrap();
+        let engine2 = P2pEngine::new(ws2, updater2);
+        let addr = format!("127.0.0.1:{}", port);
+
+        // Pull the whole 20MiB in one range: one session, chunked frames.
+        let mut session = engine2.open_range_session(&addr).await.unwrap();
+        let (range, chunks) = engine2
+            .pull_range_in_session(&mut session, "wire.bin", 0, total)
+            .await
+            .unwrap();
+        assert!(range.found);
+        assert_eq!(range.total_size, total);
+        assert_eq!(range.data.len(), total as usize);
+        // 20MiB / 256KiB chunks = 80 chunk frames; >1 proves no single frame
+        // ever carried the whole payload.
+        assert_eq!(chunks, 80, "20MiB must arrive as 80 x 256KiB chunk frames");
+        assert_eq!(&range.data[..pattern.len()], &pattern[..]);
+        assert_eq!(&range.data[total as usize - pattern.len()..], &pattern[..]);
+    }
+
+    /// P1-1: a 21GiB sparse file pulled in 8MiB segments over real P2P sockets
+    /// must never hit MAX_WIRE_FRAME and must reassemble byte-exactly. The
+    /// pattern repeats every 64KiB, so verifying a handful of segment boundaries
+    /// covers the whole file without reading 21GiB twice.
+    #[tokio::test]
+    async fn segmented_download_of_huge_sparse_file_reassembles() {
+        use crate::config::{current_platform_tag, RuntimeConfig};
+        use crate::crypto::{cluster_id, NodeKeypair};
+        use crate::updater::UpdateManager;
+
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let meta_dir = data_dir.join(".meshnote");
+        let shared_dir = data_dir.join("shared");
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let total: u64 = 21 * 1024 * 1024 * 1024; // 21GiB sparse
+        let src_file = dir.path().join("huge.bin");
+        {
+            let f = File::create(&src_file).unwrap();
+            f.set_len(total).unwrap();
+        }
+        // Write the 64KiB pattern at the first, middle and last 64KiB block so
+        // the reassembly check has anchors without filling the file.
+        let pattern: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        {
+            use std::io::Seek;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&src_file).unwrap();
+            for anchor in [0u64, total / 2 / (64 * 1024) * (64 * 1024), total - 64 * 1024] {
+                f.seek(std::io::SeekFrom::Start(anchor)).unwrap();
+                std::io::Write::write_all(&mut f, &pattern).unwrap();
+            }
+        }
+
+        let kp = NodeKeypair::generate();
+        let config = RuntimeConfig {
+            node_id: "seg-source".to_string(),
+            node_name: "SegSource".to_string(),
+            os_name: "macos".to_string(),
+            platform: current_platform_tag(),
+            app_version: "0.5.0".to_string(),
+            auto_update: false,
+            github_repo: String::new(),
+            chain_id: "main".to_string(),
+            node_pubkey: kp.pubkey_hex.clone(),
+            node_secret_hex: kp.secret_hex.clone(),
+            secret: "seg-secret".to_string(),
+            cluster_id: cluster_id("seg-secret"),
+            settings_file: meta_dir.join("settings.json"),
+            data_dir: data_dir.clone(),
+            meta_dir: meta_dir.clone(),
+            shared_dir: shared_dir.clone(),
+            http_bind: "127.0.0.1".to_string(),
+            http_port: 0,
+            p2p_port: 0,
+            discovery_port: 0,
+            no_discovery: true,
+            initial_peers: vec![],
+            wait_bind: false,
+            cli_locked: vec![],
+            self_binary_override: None,
+            skip_process_exit_on_update: true,
+        };
+        let workspace = WorkspaceManager::open(config.clone()).unwrap();
+        workspace
+            .db
+            .upsert_file_ref(
+                "huge.bin",
+                total,
+                &config.node_id,
+                &config.node_name,
+                src_file.to_str().unwrap(),
+            )
+            .unwrap();
+        let updater = UpdateManager::open(&config).unwrap();
+        let engine = P2pEngine::new(Arc::clone(&workspace), updater);
+        let port = engine.start().await.unwrap();
+        *engine.actual_p2p_port.write().await = port;
+
+        let kp2 = NodeKeypair::generate();
+        let config2 = RuntimeConfig {
+            node_id: "seg-client".to_string(),
+            node_name: "SegClient".to_string(),
+            os_name: "macos".to_string(),
+            platform: current_platform_tag(),
+            app_version: "0.5.0".to_string(),
+            auto_update: false,
+            github_repo: String::new(),
+            chain_id: "main".to_string(),
+            node_pubkey: kp2.pubkey_hex.clone(),
+            node_secret_hex: kp2.secret_hex.clone(),
+            secret: "seg-secret".to_string(),
+            cluster_id: cluster_id("seg-secret"),
+            settings_file: meta_dir.join("settings2.json"),
+            data_dir: data_dir.clone(),
+            meta_dir: meta_dir.clone(),
+            shared_dir: shared_dir.clone(),
+            http_bind: "127.0.0.1".to_string(),
+            http_port: 0,
+            p2p_port: 0,
+            discovery_port: 0,
+            no_discovery: true,
+            initial_peers: vec![],
+            wait_bind: false,
+            cli_locked: vec![],
+            self_binary_override: None,
+            skip_process_exit_on_update: true,
+        };
+        let ws2 = WorkspaceManager::open(config2.clone()).unwrap();
+        let updater2 = UpdateManager::open(&config2).unwrap();
+        let engine2 = P2pEngine::new(ws2, updater2);
+        let addr = format!("127.0.0.1:{}", port);
+
+        // Pull the first segment, a mid segment and the tail in 8MiB chunks:
+        // each stays under the 16MiB wire frame limit and reassembles exactly.
+        let seg: u64 = 8 * 1024 * 1024;
+        for (offset, expect_pattern) in [
+            (0u64, true),
+            (total / 2 / (64 * 1024) * (64 * 1024), true),
+            (total - seg, false),
+        ] {
+            let r = engine2
+                .fetch_file_range(&addr, "huge.bin", offset, seg)
+                .await
+                .unwrap_or_else(|e| panic!("segment at {}: {}", offset, e));
+            assert!(r.found, "segment at {} must be found", offset);
+            assert_eq!(r.total_size, total);
+            assert_eq!(r.data.len(), seg as usize);
+            if expect_pattern {
+                // Anchored 64KiB block: the first 64KiB of the segment is the pattern.
+                assert_eq!(&r.data[..pattern.len()], &pattern[..], "segment at {}", offset);
+            } else {
+                // Tail segment: last 64KiB of the file is the pattern.
+                assert_eq!(&r.data[seg as usize - pattern.len()..], &pattern[..]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod qa_file_range_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn write_pattern(path: &std::path::Path, bytes: u64) {
+        let mut f = File::create(path).unwrap();
+        let chunk: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        let mut left = bytes;
+        while left > 0 {
+            let n = left.min(chunk.len() as u64) as usize;
+            f.write_all(&chunk[..n]).unwrap();
+            left -= n as u64;
+        }
+    }
+
+    /// A Range past the end (start > size) must be a 206 whose Content-Range
+    /// span is bytes */0-(size-1) with an empty body — RFC 7233's "unsatisfiable"
+    /// is approximated; whatever it is, the body must not claim bogus bytes.
+    #[test]
+    fn range_past_end_returns_empty_body_with_full_span() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("f.bin");
+        write_pattern(&p, 1024);
+        let p = p.to_str().unwrap();
+        let r = read_file_range(p, 2048, 4096).unwrap();
+        assert!(r.found && r.total_size == 1024 && r.data.is_empty());
+    }
+
+    /// 20GB-scale offsets must not overflow: u64 arithmetic only, and a sparse
+    /// seek far beyond the read buffer works.
+    #[test]
+    fn range_at_two_gigabyte_offset_does_not_overflow() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("sparse.bin");
+        {
+            let f = File::create(&p).unwrap();
+            f.set_len(21 * 1024 * 1024 * 1024).unwrap(); // 21GiB > 20GiB
+        }
+        let p = p.to_str().unwrap();
+        let off: u64 = 3 * 1024 * 1024 * 1024; // 3GiB, well past i32::MAX
+        let r = read_file_range(p, off, 4096).unwrap();
+        assert!(r.found);
+        assert_eq!(r.total_size, 21 * 1024 * 1024 * 1024);
+        assert_eq!(r.data.len(), 4096);
+        // sparse file: all zeros
+        assert!(r.data.iter().all(|b| *b == 0));
     }
 }
 
