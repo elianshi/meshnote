@@ -1081,14 +1081,17 @@ async fn register_file_ref(
 /// a bare name is looked up in $HOME/Downloads and $HOME/Desktop first, then
 /// relative to the process CWD. Returns the path to store plus its metadata.
 fn resolve_source_file(raw: &str) -> anyhow::Result<(String, std::fs::Metadata)> {
-    let direct = std::fs::metadata(raw);
+    // The UI prefills ~/Downloads/<name>; fs::metadata does not expand the
+    // tilde, so expand a leading ~ (or ~/) against $HOME before anything else.
+    let raw = expand_tilde(raw);
+    let direct = std::fs::metadata(&raw);
     if let Ok(meta) = direct {
-        let path = if raw.starts_with('/') || raw.starts_with('~') {
-            raw.to_string()
+        let path = if raw.starts_with('/') {
+            raw.clone()
         } else {
-            std::path::Path::new(raw)
+            std::path::Path::new(&raw)
                 .canonicalize()
-                .unwrap_or_else(|_| std::path::PathBuf::from(raw))
+                .unwrap_or_else(|_| std::path::PathBuf::from(&raw))
                 .to_string_lossy()
                 .into_owned()
         };
@@ -1100,7 +1103,7 @@ fn resolve_source_file(raw: &str) -> anyhow::Result<(String, std::fs::Metadata)>
     if let Some(home) = std::env::var_os("HOME") {
         let home = std::path::PathBuf::from(home);
         for dir in ["Downloads", "Desktop"] {
-            let candidate = home.join(dir).join(raw);
+            let candidate = home.join(dir).join(&raw);
             if let Ok(meta) = std::fs::metadata(&candidate) {
                 let path = candidate
                     .canonicalize()
@@ -1112,6 +1115,20 @@ fn resolve_source_file(raw: &str) -> anyhow::Result<(String, std::fs::Metadata)>
         }
     }
     Err(anyhow::anyhow!("not found: {}", direct.err().map(|e| e.to_string()).unwrap_or_default()))
+}
+
+/// Replace a leading `~` (alone or as `~/...`) with $HOME; anything else
+/// passes through untouched.
+fn expand_tilde(raw: &str) -> String {
+    if raw == "~" || raw.starts_with("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home)
+                .join(raw.trim_start_matches('~').trim_start_matches('/'))
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    raw.to_string()
 }
 
 #[cfg(test)]
@@ -1144,6 +1161,24 @@ mod resolve_source_tests {
     fn missing_bare_name_errors() {
         let err = resolve_source_file("definitely-missing-file-xyz.bin");
         assert!(err.is_err());
+    }
+
+    /// The UI prefills ~/Downloads/<name>; that exact value must resolve when
+    /// the file is there (fs::metadata alone does not expand the tilde).
+    #[test]
+    fn tilde_prefixed_path_resolves_under_home() {
+        let home = std::env::var("HOME").unwrap();
+        let name = "meshnote-tilde-probe.bin";
+        let dl = std::path::Path::new(&home).join("Downloads").join(name);
+        let tilde_path = format!("~/Downloads/{}", name);
+        if let Ok(mut f) = std::fs::File::create(&dl) {
+            f.write_all(b"x").unwrap();
+            let (path, meta) = resolve_source_file(&tilde_path).unwrap();
+            assert!(path.ends_with(name), "resolved path must end with the name: {}", path);
+            assert!(path.starts_with(&home), "tilde must expand under HOME: {}", path);
+            assert!(meta.is_file());
+            let _ = std::fs::remove_file(&dl);
+        }
     }
 }
 
