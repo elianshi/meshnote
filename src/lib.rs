@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod dag;
 pub mod db;
 pub mod github;
+pub mod mcp;
 pub mod p2p;
 pub mod updater;
 pub mod web;

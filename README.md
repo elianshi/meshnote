@@ -79,6 +79,31 @@ cargo build --release
 | `--no-discovery` | `false` | 禁用 UDP 广播，仅使用手动 `--peer` |
 | `--peer` | 无 | 手动指定对端 `IP:Port`（可多次传入） |
 
+## MCP server
+
+`meshnote --mcp` 以 stdio 方式运行一个最小 MCP（Model Context Protocol，JSON-RPC 2.0）server，复用同一个 data dir（`--data-dir`），不启动 P2P 与 Web UI，stdin 读命令、stdout 回结果、EOF 退出。适合 Claude Desktop、Codex 等外部 MCP 客户端直接拉起。
+
+第一版工具集：`list_memos` / `get_memo` / `create_memo` / `update_memo` / `delete_memo`、`list_files` / `download_file` / `upload_file`（文本）、`chain_overview`、`list_peers`（MCP 模式下 P2P 未运行，返回 `--peer` 配置的本地对端并标注未连接）。
+
+手工冒烟：
+
+```bash
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | meshnote --mcp
+```
+
+Claude Desktop 配置示例（`claude_desktop_config.json`）：
+
+```json
+{
+  "mcpServers": {
+    "meshnote": {
+      "command": "/path/to/meshnote",
+      "args": ["--mcp", "--data-dir", "/Users/you/.meshnote-workspace"]
+    }
+  }
+}
+```
+
 ## 测试
 
 ```bash

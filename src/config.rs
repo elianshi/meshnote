@@ -72,6 +72,10 @@ pub struct CliArgs {
     /// Internal flag used after self-update restart to wait briefly for old process port release
     #[arg(long, default_value_t = false, hide = true)]
     pub wait_bind: bool,
+
+    /// Run a stdio MCP server on the same data dir (no P2P, no Web UI)
+    #[arg(long, default_value_t = false)]
+    pub mcp: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

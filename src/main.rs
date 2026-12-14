@@ -1,7 +1,7 @@
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches};
 use meshnote::config::{CliArgs, RuntimeConfig};
-use meshnote::start_node;
+use meshnote::{mcp, start_node};
 use tracing_subscriber::EnvFilter;
 
 /// Maps a clap argument id to the `settings.json` field it pins. When one of
@@ -34,7 +34,21 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let args = <CliArgs as FromArgMatches>::from_arg_matches(&matches)?;
+    let run_mcp = args.mcp;
     let config = RuntimeConfig::from_cli(args, cli_locked)?;
+
+    // `meshnote mcp`: minimal stdio MCP server on the same data dir — no P2P,
+    // no Web UI. External processes (e.g. Claude Desktop) spawn this directly.
+    if run_mcp {
+        let workspace = meshnote::workspace::WorkspaceManager::open(config)?;
+        mcp::serve_stdio(
+            workspace,
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+        )
+        .await?;
+        return Ok(());
+    }
 
     tracing::info!(
         "Starting MeshNote v{} [{}] ({}) cluster={}",
