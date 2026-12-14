@@ -112,6 +112,12 @@ cargo test
 
 ## Changelog
 
+### v0.6.0 (2026-12-14)
+
+- **引用式大文件（最高 20GB）**：`引用本机文件` 只登记元数据（名称/大小/源节点/源路径），内容留在源节点磁盘；非本机登记的引用文件在源离线时从列表隐藏。
+- **Range 流式下载**：`GET /api/files/stream` 支持 `Range`/断点续传（206 + Content-Range + Accept-Ranges，含后缀形式 `bytes=-N`）；本机源经 tokio-util 流式输出，全文件不进内存；跨节点经 P2P 加密通道按 offset 拉段，wire 协议改为 Meta + 256KiB Chunk 分帧，突破单帧 16MiB 限制；UI 下载按 8MiB 分段 fetch。
+- 登记弹窗显式「源文件绝对路径」输入（Chrome 79+ 移除了 `File.path`）；删除引用文件只删登记行，不动源文件。
+
 ### v0.5.0 (2026-12-14)
 
 - **MCP server**：新增 `meshnote --mcp`，以 stdio（JSON-RPC 2.0）运行最小 MCP server，复用 `--data-dir`，不启动 P2P 与 Web UI。第一版工具集：备忘录增删改查（`list_memos` / `get_memo` / `create_memo` / `update_memo` / `delete_memo`）、共享文件（`list_files` / `download_file` / `upload_file`）、`chain_overview` 与 `list_peers`。
