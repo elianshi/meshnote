@@ -109,3 +109,16 @@ Claude Desktop 配置示例（`claude_desktop_config.json`）：
 ```bash
 cargo test
 ```
+
+## Changelog
+
+### v0.5.0 (2026-12-14)
+
+- **MCP server**：新增 `meshnote --mcp`，以 stdio（JSON-RPC 2.0）运行最小 MCP server，复用 `--data-dir`，不启动 P2P 与 Web UI。第一版工具集：备忘录增删改查（`list_memos` / `get_memo` / `create_memo` / `update_memo` / `delete_memo`）、共享文件（`list_files` / `download_file` / `upload_file`）、`chain_overview` 与 `list_peers`。
+- 启动时执行 `initialize_and_reconcile`，shared/ 目录中 Web UI 之外落盘的文件对 MCP 工具立即可见。
+- JSON-RPC 错误码规范：未知工具/参数错误返回 `-32602`，未知方法返回 `-32601`，业务失败（如 memo/file 未找到）统一走 `result.isError: true`。
+
+### v0.4.3 (2026-12-12)
+
+- 同步失败在 Web UI 可见（不再只写日志）；失败同步主导 staleness 判定。
+- 节点设置页（Web UI 可编辑）；修复 macOS 文件监听、inline blob 物化与同步超时；Sprint 2 回归测试。
