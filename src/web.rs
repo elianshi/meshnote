@@ -1051,24 +1051,26 @@ async fn stream_file_ref(
                 .split_once('-')
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "bad Range header".to_string()))?;
             let total = record.size;
-            let start: u64 = if a.is_empty() {
-                // suffix form bytes=-N: last N bytes
+            let (start, end): (u64, u64) = if a.is_empty() {
+                // suffix form bytes=-N: last N bytes, always ending at EOF
                 let n: u64 = b
                     .trim()
                     .parse()
                     .map_err(|_| (StatusCode::BAD_REQUEST, "bad Range header".to_string()))?;
-                total.saturating_sub(n)
+                (total.saturating_sub(n), total.saturating_sub(1))
             } else {
-                a.trim()
+                let start = a
+                    .trim()
                     .parse()
-                    .map_err(|_| (StatusCode::BAD_REQUEST, "bad Range header".to_string()))?
-            };
-            let end: u64 = if b.trim().is_empty() {
-                total.saturating_sub(1)
-            } else {
-                b.trim()
-                    .parse()
-                    .map_err(|_| (StatusCode::BAD_REQUEST, "bad Range header".to_string()))?
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "bad Range header".to_string()))?;
+                let end = if b.trim().is_empty() {
+                    total.saturating_sub(1)
+                } else {
+                    b.trim()
+                        .parse()
+                        .map_err(|_| (StatusCode::BAD_REQUEST, "bad Range header".to_string()))?
+                };
+                (start, end)
             };
             if start > end || total == 0 {
                 return Ok(range_response(
@@ -1280,6 +1282,142 @@ fn range_response(
 #[derive(Deserialize)]
 struct PathQuery {
     path: String,
+}
+
+#[cfg(test)]
+mod qa_stream_tests {
+    use super::*;
+    use crate::config::{current_platform_tag, RuntimeConfig};
+    use crate::crypto::{cluster_id, NodeKeypair};
+    use crate::updater::UpdateManager;
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use std::io::Write;
+    use std::fs;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    /// HTTP-level coverage of /api/files/stream that the p2p-layer tests miss:
+    /// 206 status, Content-Range, exact byte span, and 404 for unknown refs.
+    #[tokio::test]
+    async fn stream_endpoint_serves_ranges_and_404s() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let meta_dir = data_dir.join(".meshnote");
+        let shared_dir = data_dir.join("shared");
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+        let kp = NodeKeypair::generate();
+        let config = RuntimeConfig {
+            node_id: "stream-node".to_string(),
+            node_name: "StreamNode".to_string(),
+            os_name: "macos".to_string(),
+            platform: current_platform_tag(),
+            app_version: "0.5.0".to_string(),
+            auto_update: false,
+            github_repo: String::new(),
+            chain_id: "main".to_string(),
+            node_pubkey: kp.pubkey_hex,
+            node_secret_hex: kp.secret_hex,
+            secret: "stream-secret".to_string(),
+            cluster_id: cluster_id("stream-secret"),
+            settings_file: meta_dir.join("settings.json"),
+            data_dir,
+            meta_dir,
+            shared_dir,
+            http_bind: "127.0.0.1".to_string(),
+            http_port: 0,
+            p2p_port: 0,
+            discovery_port: 0,
+            no_discovery: true,
+            initial_peers: vec![],
+            wait_bind: false,
+            cli_locked: vec![],
+            self_binary_override: None,
+            skip_process_exit_on_update: true,
+        };
+        let workspace = Arc::new(WorkspaceManager::open(config.clone()).unwrap());
+        let src = dir.path().join("big.bin");
+        let chunk: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        {
+            let mut f = fs::File::create(&src).unwrap();
+            for _ in 0..16 {
+                f.write_all(&chunk).unwrap();
+            }
+        }
+        workspace
+            .db
+            .upsert_file_ref("big.bin", 1024 * 1024, &config.node_id, &config.node_name, src.to_str().unwrap())
+            .unwrap();
+        let updater = UpdateManager::open(&config).unwrap();
+        let p2p = crate::p2p::P2pEngine::new(Arc::clone(&workspace), Arc::clone(&updater));
+        let github = crate::github::GithubReleaseService::open(
+            Arc::clone(workspace.db()),
+            &config.meta_dir,
+            config.github_repo.clone(),
+            config.app_version.clone(),
+        );
+        let state = AppState {
+            workspace: Arc::clone(&workspace),
+            p2p: p2p,
+            updater,
+            github,
+            http_port: 0,
+        };
+        let router = build_router(state);
+
+        let get = async |range: Option<&'static str>| {
+            let mut b = axum::http::Request::builder()
+                .uri("/api/files/stream?path=big.bin")
+                .body(Body::empty())
+                .unwrap();
+            if let Some(r) = range {
+                b.headers_mut().insert(header::RANGE, r.parse().unwrap());
+            }
+            let resp = router.clone().oneshot(b).await.unwrap();
+            let (parts, body) = resp.into_parts();
+            let bytes = body.collect().await.unwrap().to_bytes();
+            (axum::http::Response::from_parts(parts, Body::empty()), bytes)
+        };
+
+        // mid-file Range → 206, exact span and content
+        let (resp, bytes) = get(Some("bytes=1000-5095")).await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 1000-5095/1048576"
+        );
+        assert_eq!(bytes.len(), 4096);
+        let expected: Vec<u8> = (0..4096u32).map(|i| ((1000 + i as u64) % 256) as u8).collect();
+        assert_eq!(bytes.to_vec(), expected);
+
+        // open-ended Range → 206 to EOF
+        let (resp, bytes) = get(Some("bytes=1048566-")).await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(bytes.len(), 10);
+
+        // suffix form → last N bytes
+        let (resp, bytes) = get(Some("bytes=-100")).await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(bytes.len(), 100);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 1048476-1048575/1048576"
+        );
+
+        // no Range → 200 full body
+        let (resp, bytes) = get(None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(bytes.len(), 1024 * 1024);
+
+        // unknown ref → 404
+        let req = axum::http::Request::builder()
+            .uri("/api/files/stream?path=nope.bin")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
 }
 
 async fn delete_file(
