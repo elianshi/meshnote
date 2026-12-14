@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use serde::Serialize;
 
 pub const INLINE_BLOB_LIMIT: usize = 512 * 1024;
 
@@ -131,6 +132,15 @@ impl SqliteStore {
                 http_port INTEGER NOT NULL,
                 last_seen_ms INTEGER NOT NULL,
                 last_sync_ms INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS file_refs (
+                rel_path TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                source_node_id TEXT NOT NULL,
+                source_node_name TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS sync_chains (
@@ -589,6 +599,91 @@ impl SqliteStore {
         Ok(())
     }
 
+    // ---- Referenced large files (metadata only, content stays on the source node) ----
+
+    pub fn upsert_file_ref(
+        &self,
+        rel_path: &str,
+        size: u64,
+        source_node_id: &str,
+        source_node_name: &str,
+        source_path: &str,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO file_refs (
+                rel_path, size, source_node_id, source_node_name, source_path, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(rel_path) DO UPDATE SET
+                size = excluded.size,
+                source_node_id = excluded.source_node_id,
+                source_node_name = excluded.source_node_name,
+                source_path = excluded.source_path,
+                created_at_ms = excluded.created_at_ms",
+            params![
+                rel_path,
+                size as i64,
+                source_node_id,
+                source_node_name,
+                source_path,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_file_ref(&self, rel_path: &str) -> Option<FileRefRecord> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT rel_path, size, source_node_id, source_node_name, source_path
+             FROM file_refs WHERE rel_path = ?1",
+            params![rel_path],
+            |row| {
+                Ok(FileRefRecord {
+                    rel_path: row.get(0)?,
+                    size: row.get::<_, i64>(1)?.max(0) as u64,
+                    source_node_id: row.get(2)?,
+                    source_node_name: row.get(3)?,
+                    source_path: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn list_file_refs(&self) -> Vec<FileRefRecord> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT rel_path, size, source_node_id, source_node_name, source_path
+             FROM file_refs ORDER BY rel_path ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok(FileRefRecord {
+                    rel_path: row.get(0)?,
+                    size: row.get::<_, i64>(1)?.max(0) as u64,
+                    source_node_id: row.get(2)?,
+                    source_node_name: row.get(3)?,
+                    source_path: row.get(4)?,
+                })
+            }) {
+                for r in rows.flatten() {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn delete_file_ref(&self, rel_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM file_refs WHERE rel_path = ?1", params![rel_path])?;
+        Ok(())
+    }
+
     pub fn load_materialized(&self) -> HashSet<String> {
         let conn = self.conn.lock().unwrap();
         let mut set = HashSet::new();
@@ -715,4 +810,15 @@ fn str_to_action(s: &str) -> ChangeAction {
         "merge" => ChangeAction::Merge,
         _ => ChangeAction::Update,
     }
+}
+
+/// One referenced large file: metadata only, the content stays on the source
+/// node's disk and is streamed by offset on demand.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileRefRecord {
+    pub rel_path: String,
+    pub size: u64,
+    pub source_node_id: String,
+    pub source_node_name: String,
+    pub source_path: String,
 }

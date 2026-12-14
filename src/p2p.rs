@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
@@ -186,6 +186,19 @@ enum WireMsg {
     GetUpdateArtifact { platform: String },
     UpdateArtifactOffer { info: Option<UpdateArtifactInfo> },
     GetUpdateBinary { version: String, platform: String },
+    /// Range read of a referenced (large) file: pull `length` bytes starting
+    /// at `offset` from a path registered by this peer's own node.
+    GetFileRange {
+        path: String,
+        offset: u64,
+        length: u64,
+    },
+    FileRange {
+        path: String,
+        total_size: u64,
+        found: bool,
+        data: Vec<u8>,
+    },
     Ack { ok: bool, message: Option<String> },
     Done,
 }
@@ -1209,6 +1222,14 @@ impl P2pEngine {
                     self.send_update_binary_response(&mut stream, &mut cipher, &version, &platform)
                         .await?;
                 }
+                WireMsg::GetFileRange {
+                    path,
+                    offset,
+                    length,
+                } => {
+                    self.send_file_range_response(&mut stream, &mut cipher, &path, offset, length)
+                        .await?;
+                }
                 WireMsg::Done => break,
                 other => {
                     return Err(anyhow!("unexpected wire message on server: {:?}", other));
@@ -1250,6 +1271,51 @@ impl P2pEngine {
         }
 
         Ok(())
+    }
+
+    /// Serve a byte range of a referenced file straight from its source path.
+    /// Only the registered source node answers `found: true`; every other node
+    /// replies `found: false` because referenced files have no secondary copies.
+    async fn send_file_range_response(
+        &self,
+        stream: &mut TcpStream,
+        cipher: &mut SessionCipher,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<()> {
+        // The path is only trusted when this node is the registered source;
+        // otherwise the file is invisible here (no secondary copies exist).
+        let refs = self.workspace.db.list_file_refs();
+        let owned = refs
+            .iter()
+            .find(|r| r.rel_path == path && r.source_node_id == self.workspace.config.node_id);
+        // The wire path is the registration key (rel_path); the bytes come from
+        // the registered absolute source_path on this node's disk.
+        let file = match owned {
+            Some(record) => read_file_range(&record.source_path, offset, length)
+                .unwrap_or(FileRange {
+                    total_size: 0,
+                    found: false,
+                    data: Vec::new(),
+                }),
+            None => FileRange {
+                total_size: 0,
+                found: false,
+                data: Vec::new(),
+            },
+        };
+        send_wire(
+            stream,
+            cipher,
+            &WireMsg::FileRange {
+                path: path.to_string(),
+                total_size: file.total_size,
+                found: file.found,
+                data: file.data,
+            },
+        )
+        .await
     }
 
     async fn send_update_binary_response(
@@ -1335,6 +1401,85 @@ impl P2pEngine {
         }
         self.recv_blob_stream(stream, cipher, hash, total_size)
             .await
+    }
+
+    /// Pull one byte range of a referenced file from the source node over the
+    /// existing encrypted P2P channel. Connects, handshakes, pulls the range and
+    /// closes: downloads are one-shot, so no session is kept between requests.
+    pub async fn fetch_file_range(
+        &self,
+        addr: &str,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<FileRange> {
+        let mut stream =
+            tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
+        let cfg = &self.workspace.config;
+
+        let mut client_nonce = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut client_nonce);
+        let init = HandshakeInit {
+            cluster_id: cfg.cluster_id.clone(),
+            node_id: cfg.node_id.clone(),
+            node_name: cfg.node_name.clone(),
+            os_name: cfg.os_name.clone(),
+            platform: cfg.platform.clone(),
+            app_version: cfg.app_version.clone(),
+            chain_id: cfg.chain_id.clone(),
+            chain_height: self.workspace.chain.read().await.head_height(),
+            node_pubkey: cfg.node_pubkey.clone(),
+            p2p_port: self.p2p_port().await,
+            http_port: cfg.http_port,
+            nonce: client_nonce,
+            hmac: sign_handshake(&cfg.secret, "client", &client_nonce, &cfg.node_id),
+        };
+        write_plain_json(&mut stream, &init).await?;
+        let ack: HandshakeAck = read_plain_json(&mut stream).await?;
+        if ack.error.is_some() {
+            return Err(anyhow!(
+                "peer refused handshake: {}",
+                ack.error.unwrap_or_default()
+            ));
+        }
+        if ack.cluster_id != cfg.cluster_id {
+            return Err(anyhow!("cluster mismatch"));
+        }
+        if !verify_handshake(&cfg.secret, "server", &ack.nonce, &ack.node_id, &ack.hmac) {
+            return Err(anyhow!("peer failed authentication"));
+        }
+        let mut cipher = SessionCipher::new(&cfg.secret, &client_nonce, &ack.nonce, true)?;
+
+        send_wire(
+            &mut stream,
+            &mut cipher,
+            &WireMsg::GetFileRange {
+                path: path.to_string(),
+                offset,
+                length,
+            },
+        )
+        .await?;
+        let range = match recv_wire(&mut stream, &mut cipher).await? {
+            WireMsg::FileRange {
+                path: resp_path,
+                total_size,
+                found,
+                data,
+            } => {
+                if resp_path != path {
+                    return Err(anyhow!("file range path mismatch"));
+                }
+                FileRange {
+                    total_size,
+                    found,
+                    data,
+                }
+            }
+            other => return Err(anyhow!("expected FileRange, got {:?}", other)),
+        };
+        let _ = send_wire(&mut stream, &mut cipher, &WireMsg::Done).await;
+        Ok(range)
     }
 
     /// Blobs up to INLINE_BLOB_LIMIT also live in SQLite, so `has_blob()` can be true while the
@@ -1633,6 +1778,210 @@ async fn recv_wire(stream: &mut TcpStream, cipher: &mut SessionCipher) -> Result
     stream.read_exact(&mut enc).await?;
     let plain = cipher.decrypt(&enc)?;
     Ok(serde_json::from_slice(&plain)?)
+}
+
+/// One byte range of a referenced file, as returned by both the local-disk and
+/// the P2P pull paths.
+#[derive(Debug, Clone)]
+pub struct FileRange {
+    /// Total size of the source file, so a Range request past EOF can be capped.
+    pub total_size: u64,
+    /// False when the responding node is not the registered source (or the file
+    /// vanished from its disk); the caller then reports "源离线不可下载".
+    pub found: bool,
+    pub data: Vec<u8>,
+}
+
+/// Read `length` bytes at `offset` from a referenced file's source path,
+/// streaming through a fixed buffer so a 20GB file never sits fully in memory.
+/// Short reads past EOF are allowed; `total_size` always reports the real size.
+pub fn read_file_range(path: &str, offset: u64, length: u64) -> Result<FileRange> {
+    let p = Path::new(path);
+    let total_size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let mut f = File::open(p)?;
+    if offset >= total_size {
+        return Ok(FileRange {
+            total_size,
+            found: true,
+            data: Vec::new(),
+        });
+    }
+    f.seek(SeekFrom::Start(offset))?;
+    let mut remaining = length.min(total_size - offset);
+    let mut data = Vec::with_capacity(remaining.min(4 * 1024 * 1024) as usize);
+    let mut buf = vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(FileRange {
+        total_size,
+        found: true,
+        data,
+    })
+}
+
+#[cfg(test)]
+mod file_range_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn range_read_local_paths() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("big.bin");
+        let mut f = File::create(&path).unwrap();
+        // deterministic 1 MiB payload
+        let chunk: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        for _ in 0..16 {
+            f.write_all(&chunk).unwrap();
+        }
+        drop(f);
+        let p = path.to_str().unwrap();
+        let total = 1024 * 1024u64;
+
+        // mid-file range: byte 1000 of the repeating 256-value pattern
+        let r = read_file_range(p, 1000, 4096).unwrap();
+        assert!(r.found && r.total_size == total && r.data.len() == 4096);
+        let expected: Vec<u8> = (0..4096u32).map(|i| ((1000 + i as u64) % 256) as u8).collect();
+        assert_eq!(r.data, expected);
+
+        // range past EOF is truncated, total_size still reported
+        let r = read_file_range(p, total - 10, 9999).unwrap();
+        assert!(r.found && r.data.len() == 10);
+
+        // offset at/past EOF returns empty with correct total
+        let r = read_file_range(p, total, 100).unwrap();
+        assert!(r.found && r.data.is_empty() && r.total_size == total);
+
+        // missing file: not found
+        let r = read_file_range(&dir.path().join("nope.bin").to_string_lossy(), 0, 10);
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn p2p_file_range_roundtrip_over_real_socket() {
+        use crate::config::{current_platform_tag, RuntimeConfig};
+        use crate::crypto::{cluster_id, NodeKeypair};
+        use crate::updater::UpdateManager;
+        use std::io::Write as _;
+
+        let dir = TempDir::new().unwrap();
+        // Both nodes share ONE data dir so they share the SQLite store where
+        // the file_ref rows live — the source's registration must be visible
+        // to the engine answering GetFileRange.
+        let data_dir = dir.path().to_path_buf();
+        let meta_dir = data_dir.join(".meshnote");
+        let shared_dir = data_dir.join("shared");
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let kp = NodeKeypair::generate();
+        let mut config = RuntimeConfig {
+            node_id: "range-source".to_string(),
+            node_name: "RangeSource".to_string(),
+            os_name: "macos".to_string(),
+            platform: current_platform_tag(),
+            app_version: "0.5.0".to_string(),
+            auto_update: false,
+            github_repo: String::new(),
+            chain_id: "main".to_string(),
+            node_pubkey: kp.pubkey_hex.clone(),
+            node_secret_hex: kp.secret_hex.clone(),
+            secret: "range-secret".to_string(),
+            cluster_id: cluster_id("range-secret"),
+            settings_file: meta_dir.join("settings.json"),
+            data_dir: data_dir.clone(),
+            meta_dir: meta_dir.clone(),
+            shared_dir: shared_dir.clone(),
+            http_bind: "127.0.0.1".to_string(),
+            http_port: 0,
+            p2p_port: 0,
+            discovery_port: 0,
+            no_discovery: true,
+            initial_peers: vec![],
+            wait_bind: false,
+            cli_locked: vec![],
+            self_binary_override: None,
+            skip_process_exit_on_update: true,
+        };
+        let workspace = WorkspaceManager::open(config.clone()).unwrap();
+
+        // A 1 MiB "large" file registered on this node, content outside shared/.
+        let src_file = dir.path().join("source.bin");
+        let chunk: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        let mut f = File::create(&src_file).unwrap();
+        for _ in 0..16 {
+            f.write_all(&chunk).unwrap();
+        }
+        drop(f);
+        workspace
+            .db
+            .upsert_file_ref(
+                "big/source.bin",
+                1024 * 1024,
+                &config.node_id,
+                &config.node_name,
+                src_file.to_str().unwrap(),
+            )
+            .unwrap();
+
+        let updater = UpdateManager::open(&config).unwrap();
+        let engine = P2pEngine::new(Arc::clone(&workspace), updater);
+        config.p2p_port = 0;
+        let port = engine.start().await.unwrap();
+        *engine.actual_p2p_port.write().await = port;
+
+        // Second engine connects over the encrypted channel and pulls a range.
+        let kp2 = NodeKeypair::generate();
+        let config2 = RuntimeConfig {
+            node_id: "range-client".to_string(),
+            node_name: "RangeClient".to_string(),
+            os_name: "macos".to_string(),
+            platform: current_platform_tag(),
+            app_version: "0.5.0".to_string(),
+            auto_update: false,
+            github_repo: String::new(),
+            chain_id: "main".to_string(),
+            node_pubkey: kp2.pubkey_hex.clone(),
+            node_secret_hex: kp2.secret_hex.clone(),
+            secret: "range-secret".to_string(),
+            cluster_id: cluster_id("range-secret"),
+            settings_file: meta_dir.join("settings2.json"),
+            data_dir: data_dir.clone(),
+            meta_dir: meta_dir.clone(),
+            shared_dir: shared_dir.clone(),
+            http_bind: "127.0.0.1".to_string(),
+            http_port: 0,
+            p2p_port: 0,
+            discovery_port: 0,
+            no_discovery: true,
+            initial_peers: vec![],
+            wait_bind: false,
+            cli_locked: vec![],
+            self_binary_override: None,
+            skip_process_exit_on_update: true,
+        };
+        let ws2 = WorkspaceManager::open(config2.clone()).unwrap();
+        let updater2 = UpdateManager::open(&config2).unwrap();
+        let engine2 = P2pEngine::new(ws2, updater2);
+        let addr = format!("127.0.0.1:{}", port);
+        let r = engine2.fetch_file_range(&addr, "big/source.bin", 5000, 4096).await.unwrap();
+        assert!(r.found);
+        assert_eq!(r.total_size, 1024 * 1024);
+        assert_eq!(r.data.len(), 4096);
+        let expected: Vec<u8> = (0..4096u32).map(|i| ((5000 + i as u64) % 256) as u8).collect();
+        assert_eq!(r.data, expected);
+
+        // Unknown path on the source answers found=false (not the source of it).
+        let r = engine2.fetch_file_range(&addr, "missing/other.bin", 0, 10).await.unwrap();
+        assert!(!r.found && r.data.is_empty());
+    }
 }
 
 #[cfg(test)]

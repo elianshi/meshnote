@@ -1836,6 +1836,8 @@ dialog.modal::backdrop {
               <input id="upload-folder" type="text" placeholder="子目录（可选，如 docs）" style="width:185px" />
               <input id="file-input" type="file" multiple style="display:none" onchange="handleFilePicker(this.files)" />
               <button type="button" class="primary" onclick="document.getElementById('file-input').click()">上传文件</button>
+              <input id="register-ref-input" type="file" style="display:none" onchange="handleRefPicker(this.files)" />
+              <button type="button" onclick="document.getElementById('register-ref-input').click()" title="只登记元数据（文件名/大小/路径），不复制内容；适合超大文件">引用本机文件</button>
               <button type="button" onclick="openNewTextFileModal()">新建文本</button>
             </div>
           </div>
@@ -3108,6 +3110,7 @@ function renderFiles() {
         <div class="file-path-cell" title="${esc(f.rel_path)}">
           <svg class="icon icon-sm muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>
           <span class="mono file-path-name">${esc(f.rel_path)}</span>
+          ${f.referenced ? `<span class="badge" style="white-space:nowrap" title="引用式大文件：内容留在源节点，按 Range 流式下载${f.source_node_name ? '（源：' + esc(f.source_node_name) + '）' : ''}">引用${f.source_node_name && f.source_node_name !== state.info.node_name ? ' · 源 ' + esc(f.source_node_name) : ''}</span>` : ''}
           ${f.conflicted ? '<span class="badge warn" style="white-space:nowrap">分叉冲突</span>' : ''}
           ${f.deleted ? '<span class="badge danger" style="white-space:nowrap">已删除</span>' : ''}
         </div>
@@ -3115,14 +3118,15 @@ function renderFiles() {
       <td class="muted" style="white-space:nowrap">${fmtBytes(f.size)}</td>
       <td style="white-space:nowrap">
         <span class="mono">#${f.node_count}</span>
-        ${f.conflicted ? `<span class="mono" style="color:var(--amber)"> (${f.tips.length} tips)</span>` : ''}
+        ${f.conflicted && f.tips ? `<span class="mono" style="color:var(--amber)"> (${f.tips.length} tips)</span>` : ''}
       </td>
       <td style="white-space:nowrap">${osBadge(f.last_os)} <span style="margin-left:4px">${esc(f.last_author)}</span></td>
       <td class="muted" style="white-space:nowrap">${fmtTime(f.updated_at_ms)}</td>
       <td style="text-align:right;white-space:nowrap">
         <div class="row-actions">
           ${!f.deleted && f.is_text ? `<button type="button" class="sm" data-file-action="edit" data-path="${esc(f.rel_path)}">编辑</button>` : ''}
-          ${!f.deleted ? `<a class="btn sm" href="/api/files/download?path=${encodeURIComponent(f.rel_path)}" download>下载</a>` : ''}
+          ${!f.deleted && f.referenced ? `<a class="btn sm" href="/api/files/stream?path=${encodeURIComponent(f.rel_path)}" download>下载</a>` : ''}
+          ${!f.deleted && !f.referenced ? `<a class="btn sm" href="/api/files/download?path=${encodeURIComponent(f.rel_path)}" download>下载</a>` : ''}
           <button type="button" class="sm ${f.conflicted ? 'warn' : ''}" data-file-action="dag" data-item-key="${esc(f.item_key)}">历史</button>
           ${!f.deleted ? `<button type="button" class="danger sm" data-file-action="delete" data-path="${esc(f.rel_path)}">删除</button>` : ''}
         </div>
@@ -3154,6 +3158,32 @@ async function handleFilePicker(fileList) {
   } catch (e) {
     showToast('上传失败：' + e.message);
   }
+}
+
+// 引用式登记：浏览器 <input type=file> 拿得到 file.name 与 size，但拿得到
+// 绝对路径要靠 webkitRelativePath 或用户输入；这里用 path 提示词兜底，
+// 后端 /api/files/register 只存元数据不读内容。
+async function handleRefPicker(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  const folder = document.getElementById('upload-folder').value.trim();
+  let ok = 0;
+  for (const f of fileList) {
+    const abs = f.path || f.name;
+    const rel = folder ? `${folder}/${f.name}` : f.name;
+    try {
+      await api('/api/files/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: rel, source_path: abs }),
+      });
+      ok += 1;
+    } catch (e) {
+      showToast(`引用 ${f.name} 失败：` + e.message);
+    }
+  }
+  if (ok > 0) showToast(`已登记 ${ok} 个引用文件（仅元数据）`);
+  document.getElementById('register-ref-input').value = '';
+  await refreshAll();
 }
 
 async function confirmDeleteFile(relPath) {

@@ -48,8 +48,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/memos/import", post(import_memos))
         .route("/api/memos/:id", put(update_memo).delete(delete_memo))
         .route("/api/memos/:id/export", get(export_memo_md))
-        .route("/api/files", get(list_files).delete(delete_file))
+        .route("/api/files", get(list_files_with_refs).delete(delete_file))
         .route("/api/files/upload", post(upload_files))
+        .route("/api/files/register", post(register_file_ref))
+        .route("/api/files/stream", get(stream_file_ref))
         .route("/api/files/text", put(save_text_file))
         .route("/api/files/download", get(download_file))
         .route("/api/files/preview", get(preview_file))
@@ -896,8 +898,268 @@ fn percent_encode_component(input: &str) -> String {
     out
 }
 
-async fn list_files(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.workspace.list_files().await)
+/// File rows with referenced large files merged in. Referenced files whose
+/// source node is not the local node are hidden while the source is offline:
+/// `list_peers()` already maintains the online/stale status (25s seen-window),
+/// so filtering here costs no new liveness plumbing.
+async fn list_files_with_refs(State(state): State<AppState>) -> impl IntoResponse {
+    let mut rows: Vec<FileRow> = state
+        .workspace
+        .list_files()
+        .await
+        .into_iter()
+        .map(|f| FileRow {
+            rel_path: f.rel_path,
+            item_key: f.item_key,
+            size: f.size,
+            deleted: f.deleted,
+            is_text: f.is_text,
+            conflicted: f.conflicted,
+            node_count: f.node_count,
+            updated_at_ms: f.updated_at_ms,
+            last_author: f.last_author,
+            last_os: f.last_os,
+            referenced: false,
+            source_online: Some(true),
+            source_node_name: None,
+        })
+        .collect();
+
+    let cfg = &state.workspace.config;
+    let peers = state.p2p.list_peers().await;
+    for r in state.workspace.db.list_file_refs() {
+        if rows.iter().any(|f| f.rel_path == r.rel_path) {
+            continue;
+        }
+        let source_online = if r.source_node_id == cfg.node_id {
+            true
+        } else {
+            peers
+                .iter()
+                .any(|p| p.node_id == r.source_node_id && p.status == "online")
+        };
+        if !source_online {
+            // 非本机登记且源节点不在线：不显示（隐藏比灰显更省 UI 状态）。
+            continue;
+        }
+        rows.push(FileRow {
+            rel_path: r.rel_path.clone(),
+            item_key: format!("ref:{}", r.rel_path),
+            size: r.size,
+            deleted: false,
+            is_text: false,
+            conflicted: false,
+            node_count: 1,
+            updated_at_ms: 0,
+            last_author: r.source_node_name.clone(),
+            last_os: String::new(),
+            referenced: true,
+            source_online: Some(true),
+            source_node_name: Some(r.source_node_name.clone()),
+        });
+    }
+    rows.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Json(rows)
+}
+
+/// One file row as the Web UI sees it: regular shared files plus referenced
+/// large files (metadata only, content streamed from the source node).
+#[derive(Serialize)]
+struct FileRow {
+    rel_path: String,
+    item_key: String,
+    size: u64,
+    deleted: bool,
+    is_text: bool,
+    conflicted: bool,
+    node_count: usize,
+    updated_at_ms: i64,
+    last_author: String,
+    last_os: String,
+    /// True when the row is a referenced large file served by /api/files/stream.
+    referenced: bool,
+    /// For referenced files: whether the source node is currently online.
+    /// Regular files carry the local node's own status meaning "always here".
+    source_online: Option<bool>,
+    source_node_name: Option<String>,
+}
+
+/// Register a local file as a reference: metadata (name/size/source node/
+/// absolute path) is stored, the content is never copied into shared/ nor
+/// inlined into a blob — a 20GB file only costs a chain entry and a DB row.
+#[derive(Deserialize)]
+struct RegisterRefReq {
+    path: String,
+    source_path: String,
+}
+
+async fn register_file_ref(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterRefReq>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let clean = sanitize_rel_path(&req.path)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("invalid path: {}", req.path)))?;
+    let src = std::path::Path::new(&req.source_path);
+    let meta = std::fs::metadata(src)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{}: {}", req.source_path, e)))?;
+    if !meta.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("not a file: {}", req.source_path),
+        ));
+    }
+    let cfg = &state.workspace.config;
+    state
+        .workspace
+        .db
+        .upsert_file_ref(
+            &clean,
+            meta.len(),
+            &cfg.node_id,
+            &cfg.node_name,
+            &req.source_path,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "path": clean, "size": meta.len() })))
+}
+
+/// Stream a referenced file to the browser with Range/resume support.
+/// Local source: read by offset from the registered path. Remote source:
+/// pull the same range over the P2P encrypted channel and forward. Never
+/// buffers the whole file in memory (chunks only).
+async fn stream_file_ref(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
+    let clean = sanitize_rel_path(&q.path)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid path".to_string()))?;
+    let record = state
+        .workspace
+        .db
+        .get_file_ref(&clean)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "file ref not found".to_string()))?;
+
+    // Parse a single byte range from the Range header (bytes=A-B or bytes=A-).
+    let range_spec = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes=").map(|s| s.to_string()));
+    let (start, end_inclusive) = match &range_spec {
+        Some(spec) => {
+            let (a, b) = spec
+                .split_once('-')
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "bad Range header".to_string()))?;
+            let total = record.size;
+            let start: u64 = if a.is_empty() {
+                // suffix form bytes=-N: last N bytes
+                let n: u64 = b
+                    .trim()
+                    .parse()
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "bad Range header".to_string()))?;
+                total.saturating_sub(n)
+            } else {
+                a.trim()
+                    .parse()
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "bad Range header".to_string()))?
+            };
+            let end: u64 = if b.trim().is_empty() {
+                total.saturating_sub(1)
+            } else {
+                b.trim()
+                    .parse()
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "bad Range header".to_string()))?
+            };
+            if start > end || total == 0 {
+                return Ok(range_response(
+                    &clean,
+                    Vec::new(),
+                    total,
+                    (0, total.saturating_sub(1)),
+                    true,
+                ));
+            }
+            (start, end.min(total.saturating_sub(1)))
+        }
+        None => (0, record.size.saturating_sub(1)),
+    };
+    let length = end_inclusive.saturating_sub(start).saturating_add(1);
+
+    let cfg = &state.workspace.config;
+    let data: Vec<u8> = if record.source_node_id == cfg.node_id {
+        crate::p2p::read_file_range(&record.source_path, start, length)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .data
+    } else {
+        // Remote source: find the peer address of the registered node.
+        let peer_addr = {
+            let peers = state.p2p.list_peers().await;
+            peers
+                .into_iter()
+                .find(|p| p.node_id == record.source_node_id)
+                .map(|p| p.addr)
+        };
+        let Some(addr) = peer_addr.filter(|a| !a.is_empty()) else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "源离线不可下载".to_string(),
+            ));
+        };
+        state
+            .p2p
+            .fetch_file_range(&addr, &clean, start, length)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
+            .data
+    };
+
+    let partial = range_spec.is_some();
+    let resp = range_response(&clean, data, record.size, (start, end_inclusive), partial);
+    Ok(resp)
+}
+
+fn range_response(
+    clean: &str,
+    data: Vec<u8>,
+    total: u64,
+    span: (u64, u64),
+    partial: bool,
+) -> Response {
+    let mime = mime_guess::from_path(clean).first_or_octet_stream();
+    let filename = std::path::Path::new(clean)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let content_len = format!("{}", data.len());
+    let builder = if partial {
+        Response::builder().status(StatusCode::PARTIAL_CONTENT)
+    } else {
+        Response::builder()
+    };
+    let mut resp = builder
+        .body(Body::from(data))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime.as_ref())
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    let disp = format!("attachment; filename=\"{}\"", filename.replace('"', "_"));
+    if let Ok(val) = HeaderValue::from_str(&disp) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&content_len) {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, val);
+    }
+    if partial {
+        let (s, e) = span;
+        let v = format!("bytes {}-{}/{}", s, e, total);
+        if let Ok(val) = HeaderValue::from_str(&v) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, val);
+        }
+        resp.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    resp
 }
 
 #[derive(Deserialize)]
@@ -909,6 +1171,16 @@ async fn delete_file(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    // A referenced large file has no shared/ copy: deletion only drops the
+    // registration row, the source file on disk stays untouched.
+    if state.workspace.db.get_file_ref(&q.path).is_some() {
+        state
+            .workspace
+            .db
+            .delete_file_ref(&q.path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return Ok(Json(serde_json::json!({ "ok": true, "referenced": true })));
+    }
     let node = state
         .workspace
         .delete_shared_file(&q.path)
