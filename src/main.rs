@@ -41,6 +41,9 @@ async fn main() -> anyhow::Result<()> {
     // no Web UI. External processes (e.g. Claude Desktop) spawn this directly.
     if run_mcp {
         let workspace = meshnote::workspace::WorkspaceManager::open(config)?;
+        // Same startup as the web mode's start_node: files that exist on disk
+        // must be committed into the DAG/chain before the tools can see them.
+        workspace.initialize_and_reconcile().await?;
         mcp::serve_stdio(
             workspace,
             tokio::io::stdin(),

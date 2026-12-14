@@ -12,6 +12,18 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// One of the two error classes `handle_message` distinguishes:
+/// - `InvalidParams` → JSON-RPC error -32602 (unknown tool, missing/bad arg)
+/// - `NotFound`      → the tool itself failed on business data; the client
+///                     reads `result.isError: true` instead of a protocol error
+enum CallError {
+    InvalidParams(String),
+    /// Unknown JSON-RPC method — stays a protocol error (-32601), per the
+    /// existing `unknown_method_returns_jsonrpc_error` test and QA's P1-2.
+    UnknownMethod(String),
+    NotFound(String),
+}
+
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SERVER_NAME: &str = "meshnote";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -118,6 +130,10 @@ pub async fn serve_stdio(
     stdin: impl tokio::io::AsyncRead + Unpin,
     stdout: impl tokio::io::AsyncWrite + Unpin,
 ) -> Result<()> {
+    // The web mode does this inside start_node; MCP mode must do it too, or a
+    // shared/ dir that already has files stays invisible to list_files and
+    // download_file (nothing committed them into the DAG/chain yet).
+    workspace.initialize_and_reconcile().await?;
     let mut reader = BufReader::new(stdin);
     let mut writer = stdout;
     let mut line = String::new();
@@ -159,7 +175,7 @@ pub async fn handle_message(
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Object(Map::new()));
     let result = match method {
-        "initialize" => Ok(Some(json!({
+        "initialize" => Ok::<Option<Value>, CallError>(Some(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
@@ -168,17 +184,32 @@ pub async fn handle_message(
         "notifications/initialized" | "initialized" => Ok(None),
         "tools/list" => Ok(Some(json!({"tools": tools_json()}))),
         "tools/call" => call_tool(workspace, &params).await.map(Some),
-        "" => Err(anyhow!("missing method")),
-        other => Err(anyhow!("unknown method: {}", other)),
+        "" => Err(CallError::InvalidParams("missing method".to_string())),
+        other => Err(CallError::UnknownMethod(format!("unknown method: {}", other))),
     };
 
     let value = match result {
         Ok(Some(result)) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Ok(None) => return None,
-        Err(e) => json!({
+        Err(CallError::InvalidParams(message)) => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": {"code": -32601, "message": e.to_string()}
+            "error": {"code": -32602, "message": message}
+        }),
+        Err(CallError::UnknownMethod(message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": message}
+        }),
+        Err(CallError::NotFound(message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [
+                    {"type": "text", "text": message}
+                ],
+                "isError": true
+            }
         }),
     };
     Some(value)
@@ -197,19 +228,31 @@ fn tools_json() -> Vec<Value> {
         .collect()
 }
 
-fn require_str<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
+fn require_str<'a>(params: &'a Value, key: &str) -> std::result::Result<&'a str, CallError> {
     params
         .get("arguments")
         .and_then(|args| args.get(key))
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing or non-string argument: {}", key))
+        .ok_or_else(|| CallError::InvalidParams(format!("missing or non-string argument: {}", key)))
 }
 
-async fn call_tool(workspace: &Arc<WorkspaceManager>, params: &Value) -> Result<Value> {
+impl From<anyhow::Error> for CallError {
+    fn from(e: anyhow::Error) -> Self {
+        CallError::InvalidParams(e.to_string())
+    }
+}
+
+impl From<serde_json::Error> for CallError {
+    fn from(e: serde_json::Error) -> Self {
+        CallError::InvalidParams(e.to_string())
+    }
+}
+
+async fn call_tool(workspace: &Arc<WorkspaceManager>, params: &Value) -> Result<Value, CallError> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing tool name"))?;
+        .ok_or_else(|| CallError::InvalidParams("missing tool name".to_string()))?;
 
     let text = match name {
         "list_memos" => {
@@ -247,7 +290,7 @@ async fn call_tool(workspace: &Arc<WorkspaceManager>, params: &Value) -> Result<
                 .await
                 .into_iter()
                 .find(|m| m.id == id)
-                .ok_or_else(|| anyhow!("memo not found: {}", id))?;
+                .ok_or_else(|| CallError::NotFound(format!("memo not found: {}", id)))?;
             let (memo, _node) = workspace
                 .save_memo(
                     Some(id),
@@ -282,7 +325,8 @@ async fn call_tool(workspace: &Arc<WorkspaceManager>, params: &Value) -> Result<
                 Some((Some(hash), false)) => {
                     let bytes = {
                         let dag = workspace.dag.read().await;
-                        dag.read_blob_bytes(&hash)?
+                        dag.read_blob_bytes(&hash)
+                            .map_err(|e| CallError::InvalidParams(format!("read blob failed: {}", e)))?
                     };
                     let content = String::from_utf8_lossy(&bytes).into_owned();
                     serde_json::to_string_pretty(&json!({
@@ -304,7 +348,8 @@ async fn call_tool(workspace: &Arc<WorkspaceManager>, params: &Value) -> Result<
             let content = require_str(params, "content")?.to_string();
             let node = workspace
                 .save_uploaded_file(&name, content.as_bytes())
-                .await?;
+                .await
+                .map_err(|e| CallError::InvalidParams(e.to_string()))?;
             serde_json::to_string_pretty(&json!({
                 "name": name,
                 "saved": true,
@@ -337,7 +382,7 @@ async fn call_tool(workspace: &Arc<WorkspaceManager>, params: &Value) -> Result<
                 "peers": peers
             }))?
         }
-        other => return Err(anyhow!("unknown tool: {}", other)),
+        other => return Err(CallError::InvalidParams(format!("unknown tool: {}", other))),
     };
 
     Ok(json!({
@@ -493,6 +538,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_tool_returns_invalid_params() {
+        let dir = TempDir::new().unwrap();
+        let ws = test_workspace(&dir).await;
+        let resp = handle_message(
+            &ws,
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                   "params": {"name": "no_such_tool"}}),
+        )
+        .await
+        .expect("error response must exist");
+        assert_eq!(resp["error"]["code"], json!(-32602));
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn missing_tool_argument_returns_invalid_params() {
+        let dir = TempDir::new().unwrap();
+        let ws = test_workspace(&dir).await;
+        let resp = handle_message(
+            &ws,
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                   "params": {"name": "get_memo", "arguments": {}}}),
+        )
+        .await
+        .expect("error response must exist");
+        assert_eq!(resp["error"]["code"], json!(-32602));
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("id"));
+    }
+
+    #[tokio::test]
+    async fn update_missing_memo_returns_is_error_result() {
+        let dir = TempDir::new().unwrap();
+        let ws = test_workspace(&dir).await;
+        let resp = handle_message(
+            &ws,
+            json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                   "params": {"name": "update_memo",
+                       "arguments": {"id": "nope", "title": "t", "markdown": "m"}}}),
+        )
+        .await
+        .expect("result response must exist");
+        assert!(resp["error"].is_null(), "business failure must not be a JSON-RPC error: {}", resp);
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert!(resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("memo not found"));
+    }
+
+    #[tokio::test]
     async fn stdio_roundtrip_initialize_and_tools_call() {
         let dir = TempDir::new().unwrap();
         let ws = test_workspace(&dir).await;
@@ -509,5 +610,47 @@ mod tests {
         assert_eq!(responses[0]["result"]["protocolVersion"], PROTOCOL_VERSION);
         assert_eq!(responses[1]["id"], json!(2));
         assert_eq!(responses[1]["result"]["isError"], json!(false));
+    }
+
+    /// Files edited on disk while no node was running are only visible after
+    /// `initialize_and_reconcile`. MCP mode must run it inside `serve_stdio`
+    /// (the test drives that loop, since the test has no stdin/stdout pipes),
+    /// so a plain `open` plus one message still sees pre-existing shared files.
+    #[tokio::test]
+    async fn list_files_and_download_see_disk_files_without_reconcile() {
+        let dir = TempDir::new().unwrap();
+        let ws = WorkspaceManager::open(make_test_config(&dir)).unwrap();
+        fs::create_dir_all(dir.path().join("shared").join("notes")).unwrap();
+        fs::write(dir.path().join("shared").join("notes").join("a.txt"), "disk edit\n").unwrap();
+
+        let input = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"list_files\"}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"download_file\",\"arguments\":{{\"key\":\"notes/a.txt\"}}}}}}\n"
+        );
+        let mut out: Vec<u8> = Vec::new();
+        serve_stdio(ws, input.as_bytes(), &mut out).await.unwrap();
+        let responses: Vec<Value> = out
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 2);
+
+        let listed = &responses[0];
+        let text = listed["result"]["content"][0]["text"].as_str().unwrap();
+        let files: Vec<Value> = serde_json::from_str(text).unwrap();
+        assert!(
+            files.iter().any(|f| f["rel_path"] == "notes/a.txt" || f["path"] == "notes/a.txt" || f["name"] == "a.txt"),
+            "disk file missing from list_files: {}",
+            text
+        );
+
+        let downloaded = &responses[1];
+        assert_eq!(
+            downloaded["result"]["isError"],
+            json!(false),
+            "download_file failed on a file that exists on disk: {}",
+            downloaded
+        );
     }
 }
