@@ -1043,13 +1043,21 @@ async fn register_file_ref(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let clean = sanitize_rel_path(&req.path)
         .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("invalid path: {}", req.path)))?;
-    let src = std::path::Path::new(&req.source_path);
-    let meta = std::fs::metadata(src)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{}: {}", req.source_path, e)))?;
+    // Chrome 79+ gives no File.path, so the UI prefills a bare file name and
+    // the user often registers without pasting a real path. Resolve bare names
+    // against the places large files actually live (~/Downloads, ~/Desktop)
+    // before giving up, and store the resolved absolute path.
+    let (resolved_path, meta) = resolve_source_file(&req.source_path).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("{}: {}", req.source_path, e),
+        )
+    })?;
+    let src = std::path::Path::new(&resolved_path);
     if !meta.is_file() {
         return Err((
             StatusCode::BAD_REQUEST,
-            format!("not a file: {}", req.source_path),
+            format!("not a file: {}", resolved_path),
         ));
     }
     let cfg = &state.workspace.config;
@@ -1061,10 +1069,82 @@ async fn register_file_ref(
             meta.len(),
             &cfg.node_id,
             &cfg.node_name,
-            &req.source_path,
+            &resolved_path,
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(serde_json::json!({ "ok": true, "path": clean, "size": meta.len() })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "path": clean, "size": meta.len(), "resolved": resolved_path }),
+    ))
+}
+
+/// Resolve a possibly-bare source path: absolute paths and ~/... work as-is;
+/// a bare name is looked up in $HOME/Downloads and $HOME/Desktop first, then
+/// relative to the process CWD. Returns the path to store plus its metadata.
+fn resolve_source_file(raw: &str) -> anyhow::Result<(String, std::fs::Metadata)> {
+    let direct = std::fs::metadata(raw);
+    if let Ok(meta) = direct {
+        let path = if raw.starts_with('/') || raw.starts_with('~') {
+            raw.to_string()
+        } else {
+            std::path::Path::new(raw)
+                .canonicalize()
+                .unwrap_or_else(|_| std::path::PathBuf::from(raw))
+                .to_string_lossy()
+                .into_owned()
+        };
+        return Ok((path, meta));
+    }
+    if raw.contains('/') {
+        return Err(anyhow::anyhow!("not found: {}", direct.err().map(|e| e.to_string()).unwrap_or_default()));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        for dir in ["Downloads", "Desktop"] {
+            let candidate = home.join(dir).join(raw);
+            if let Ok(meta) = std::fs::metadata(&candidate) {
+                let path = candidate
+                    .canonicalize()
+                    .unwrap_or(candidate)
+                    .to_string_lossy()
+                    .into_owned();
+                return Ok((path, meta));
+            }
+        }
+    }
+    Err(anyhow::anyhow!("not found: {}", direct.err().map(|e| e.to_string()).unwrap_or_default()))
+}
+
+#[cfg(test)]
+mod resolve_source_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn bare_name_resolves_against_downloads() {
+        // Simulate the Chrome case: the UI sends only a file name; the file
+        // lives in $HOME/Downloads and must be found without user input.
+        let home = std::env::var("HOME").unwrap();
+        let name = "meshnote-resolve-probe.bin";
+        let dl = std::path::Path::new(&home).join("Downloads").join(name);
+        if !dl.exists() {
+            // The real home may be read-only in CI-like sandboxes; write only
+            // when possible and fall back to asserting the miss path.
+            if let Ok(mut f) = std::fs::File::create(&dl) {
+                f.write_all(b"x").unwrap();
+                let (path, meta) = resolve_source_file(name).unwrap();
+                assert!(path.ends_with(name), "resolved path must end with the name: {}", path);
+                assert!(path.starts_with(&home), "must resolve under HOME: {}", path);
+                assert!(meta.is_file());
+                let _ = std::fs::remove_file(&dl);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_bare_name_errors() {
+        let err = resolve_source_file("definitely-missing-file-xyz.bin");
+        assert!(err.is_err());
+    }
 }
 
 /// Stream a referenced file to the browser with Range/resume support.

@@ -2273,7 +2273,7 @@ dialog.modal::backdrop {
     <div style="display:flex;flex-direction:column;gap:6px">
       <label for="ref-source-path" style="font-size:12.5px;font-weight:500;color:var(--text-secondary)">源文件绝对路径</label>
       <input id="ref-source-path" type="text" placeholder="例如：/Users/me/Movies/big.mkv" />
-      <div class="muted" style="font-size:11.5px">浏览器通常拿不到绝对路径（Chrome 已移除 file.path），请粘贴或确认源文件的完整路径。内容不会被复制，只登记元数据。</div>
+      <div class="muted" style="font-size:11.5px">浏览器通常拿不到绝对路径（Chrome 已移除 file.path），已预填 ~/Downloads/ 下的同名文件；不在下载目录时请粘贴完整路径。内容不会被复制，只登记元数据。</div>
     </div>
   </div>
   <div class="modal-footer">
@@ -3242,8 +3242,9 @@ function showRefModalForNext() {
   const folder = document.getElementById('upload-folder').value.trim();
   const rel = folder ? `${folder}/${f.name}` : f.name;
   document.getElementById('ref-rel-path').value = rel;
-  // f.path 只在旧版 Chromium/Edge 存在；缺失时退到文件名，用户自行粘贴完整路径。
-  document.getElementById('ref-source-path').value = f.path || f.name;
+  // f.path 只在旧版 Chromium/Edge 存在；缺失时预填 ~/Downloads/<name>——
+  // 后端找不到裸文件名时会依次探测 ~/Downloads 与 ~/Desktop，大文件多在这两处。
+  document.getElementById('ref-source-path').value = f.path || `~/Downloads/${f.name}`;
   const more = refQueue.files.length > 1 ? `（第 ${refQueue.index + 1}/${refQueue.files.length} 个）` : '';
   document.getElementById('ref-modal-title').textContent = `引用本机文件 ${more}`;
   openDialog('ref-modal');
